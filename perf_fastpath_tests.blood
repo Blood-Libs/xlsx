@@ -1,0 +1,83 @@
+/// Regression tests for v0.2.0 performance fast paths:
+/// chunked XML/attribute escaping, lazy `_xHHHH_` unescaping, monotonic & out-of-order writer cells,
+/// single-run vs multi-run shared strings, and zero-allocation cell value parsing.
+namespace xlsx
+
+test "xlsx_chunked_escape_and_lazy_unescape_roundtrip" {
+    // Plain underscores must round-trip without mangling
+    assert unescape_ooxml_string("REC-1001_OK_2026") == "REC-1001_OK_2026"
+    assert unescape_ooxml_string("short_") == "short_"
+    assert unescape_ooxml_string("_xZZZZ_not_hex_") == "_xZZZZ_not_hex_"
+    // Real escapes including surrogate pair (U+1F600 grinning face)
+    assert unescape_ooxml_string("hi_x000A_line2") == "hi\nline2"
+    assert unescape_ooxml_string("a_xD83D__xDE00_b") == "a😀b"
+
+    // Write + read round-trip of tricky XML/OOXML characters in shared strings, inline strings, and sheet names
+    let ws = WorksheetWriter.new("Data & 'Tests'!")?
+    ws.write_str(0u32, 0u32, "REC-1002_A&B <tag> \"q\" 's'")?
+    ws.write_str(0u32, 1u32, "  leading & trailing  ")?
+    ws.write_str(0u32, 2u32, "literal _x000A_ stays literal")?
+    ws.write_inline_str(0u32, 3u32, "ctrl\x07and\t\ncafé🚀")?
+    ws.write_str(1u32, 0u32, "REC-1003_OK")?
+    ws.write_str(1u32, 1u32, "REC-1002_A&B <tag> \"q\" 's'")? // deduplicated SST hit
+
+    let wb = WorkbookWriter.new()
+    let _ = wb.push_worksheet(move ws)?
+    let bytes = wb.to_bytes()?
+
+    let reader = Workbook.from_bytes(bytes.view_of())?
+    let sheet = reader.worksheet("Data & 'Tests'!")?
+    assert sheet.cell(0u32, 0u32) == .Some(.Str("REC-1002_A&B <tag> \"q\" 's'"))
+    assert sheet.cell(0u32, 1u32) == .Some(.Str("  leading & trailing  "))
+    assert sheet.cell(0u32, 2u32) == .Some(.Str("literal _x000A_ stays literal"))
+    assert sheet.cell(0u32, 3u32) == .Some(.Str("ctrl\x07and\t\ncafé🚀"))
+    assert sheet.cell(1u32, 0u32) == .Some(.Str("REC-1003_OK"))
+    assert sheet.cell(1u32, 1u32) == .Some(.Str("REC-1002_A&B <tag> \"q\" 's'"))
+}
+
+test "xlsx_monotonic_unsorted_and_overwrite_cells_with_row_heights" {
+    let ws = WorksheetWriter.new("Orders")?
+    // Monotonic writes
+    ws.write_int(0u32, 0u32, 10i64)?
+    ws.write_float(0u32, 1u32, 42.0)?
+    ws.write_bool(0u32, 2u32, true)?
+    ws.write_int(2u32, 0u32, 30i64)?
+    // Out-of-order write + overwrite of an earlier cell (exercises non-monotonic put_cell & sort_by)
+    ws.write_int(1u32, 0u32, 20i64)?
+    ws.write_int(0u32, 0u32, 99i64)?
+    ws.write_bool(1u32, 2u32, false)?
+    ws.set_row_height(1u32, 24.5)?
+
+    let wb = WorkbookWriter.new()
+    let _ = wb.push_worksheet(move ws)?
+    let bytes = wb.to_bytes()?
+
+    let reader = Workbook.from_bytes(bytes.view_of())?
+    let sheet = reader.worksheet("Orders")?
+    assert sheet.cell(0u32, 0u32) == .Some(.Int(99i64))
+    assert sheet.cell(0u32, 1u32) == .Some(.Float(42.0))
+    assert sheet.cell(0u32, 2u32) == .Some(.Bool(true))
+    assert sheet.cell(1u32, 0u32) == .Some(.Int(20i64))
+    assert sheet.cell(1u32, 2u32) == .Some(.Bool(false))
+    assert sheet.cell(2u32, 0u32) == .Some(.Int(30i64))
+}
+
+test "xlsx_single_and_multi_run_shared_strings_and_zero_alloc_v_parse" {
+    // Rich-text multi-run <si> with <rPh> phonetic run + single-run plain <si>
+    let sst_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"3\" uniqueCount=\"3\"><si><t>Plain_Text</t></si><si><r><t xml:space=\"preserve\">Hello </t></r><r><t>World</t></r><rPh sb=\"0\" eb=\"1\"><t>IGNORE</t></rPh></si><si><t>  trimmed  </t></si></sst>"
+    let sb: [u8] = sst_xml
+    let sst = parse_shared_strings_xml(sb, ReadOptions.default())?
+    assert sst.len() == 3
+    assert sst[0] == "Plain_Text"
+    assert sst[1] == "Hello World"
+    assert sst[2] == "trimmed"
+
+    // Zero-alloc parse_v_value edge cases (whitespace-padded int, -0 float, bool variants, SST lookup)
+    let fmts: [NumberFormatKind] = []
+    assert parse_v_value("  42 ", .Some("n"), 0u32, sst.view_of(), fmts, false)? == .Int(42i64)
+    assert parse_v_value("-0", .None, 0u32, sst.view_of(), fmts, false)? == .Float(-0.0)
+    assert parse_v_value(" 1 ", .Some("s"), 0u32, sst.view_of(), fmts, false)? == .Str("Hello World")
+    assert parse_v_value(" TRUE ", .Some("b"), 0u32, sst.view_of(), fmts, false)? == .Bool(true)
+    assert parse_v_value("false", .Some("b"), 0u32, sst.view_of(), fmts, false)? == .Bool(false)
+    assert parse_v_value("   ", .None, 0u32, sst.view_of(), fmts, false)? == .Empty
+}

@@ -30,6 +30,17 @@ priv fn writer_sip_key() -> std.crypto.SipKey {
 priv fn normalize_opc_path(path: str) -> str {
     let bs: [u8] = path
     let n = bs.len()
+    let needs_change = for i in 0..n {
+        let b = bs[i]
+        if b == '\\' || (b >= 'A' && b <= 'Z') {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_change {
+        return path.clone()
+    }
     let out = std.bytes.Bytes.with_capacity(n)
     for i in 0..n {
         let b = bs[i]
@@ -111,23 +122,35 @@ priv fn parse_x_escape_at(bs: [u8], idx: u64) -> Option<u16> {
 }
 
 /// Decode OOXML `ST_Xstring` `_xHHHH_` escapes (including UTF-16 surrogate pairs) back to UTF-8.
+/// Avoids allocating an output buffer when no valid `_xHHHH_` escape is present.
 pub fn unescape_ooxml_string(original: str) -> str {
     let bs: [u8] = original
     let n = bs.len()
     if n < 7 {
         return original.clone()
     }
-    let first = std.bytes.find_byte(bs, 0, n, '_')
-    if first == n {
+    // Scan underscores via `find_byte` until an actual `_xHHHH_` sequence is found.
+    let scan: u64 = std.bytes.find_byte(bs, 0, n, '_')
+    let first_esc: u64 = n
+    while scan + 7 <= n {
+        if parse_x_escape_at(bs, scan).is_some() {
+            first_esc = scan
+            break
+        }
+        scan = std.bytes.find_byte(bs, scan + 1, n, '_')
+    }
+    if first_esc == n {
         return original.clone()
     }
+
     let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    let changed = false
+    if first_esc > 0 {
+        out.push_bytes(bs[0..first_esc])
+    }
+    let i: u64 = first_esc
     while i < n {
         if bs[i] == '_' {
             if parse_x_escape_at(bs, i) is .Some(unit) {
-                changed = true
                 i += 7
                 let u = unit.to_u32()
                 if u >= 0xD800 && u <= 0xDBFF {
@@ -148,12 +171,13 @@ pub fn unescape_ooxml_string(original: str) -> str {
                 }
                 continue
             }
+            out.push_byte('_')
+            i += 1
+        } else {
+            let next_us = std.bytes.find_byte(bs, i, n, '_')
+            out.push_bytes(bs[i..next_us])
+            i = next_us
         }
-        out.push_byte(bs[i])
-        i += 1
-    }
-    if !changed {
-        return original.clone()
     }
     std.bytes.Bytes.into_str_lossy(move out)
 }
@@ -167,7 +191,7 @@ priv fn push_x_escape_u16(mut out: std.bytes.Bytes, v: u16) {
     out.push_byte('_')
 }
 
-/// Escape an OOXML text node:
+/// Escape an OOXML text node using chunked slice copies for unescaped runs:
 /// - Literal `_xHHHH_` sequences get their leading `_` encoded as `_x005F_` so round-trip is lossless.
 /// - XML specials `&`, `<`, `>` become `&amp;`, `&lt;`, `&gt;`.
 /// - Control characters `0x00..=0x1F` (except `\t` and `\n`), `\r`, and non-characters `U+FFFE`/`U+FFFF`
@@ -175,84 +199,122 @@ priv fn push_x_escape_u16(mut out: std.bytes.Bytes, v: u16) {
 priv fn write_ooxml_text(mut out: std.bytes.Bytes, s: str) {
     let bs: [u8] = s
     let n = bs.len()
+    let start: u64 = 0
     let i: u64 = 0
     while i < n {
         let b = bs[i]
         if b == '&' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&amp;")
             i += 1
+            start = i
         } else if b == '<' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&lt;")
             i += 1
+            start = i
         } else if b == '>' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&gt;")
             i += 1
+            start = i
         } else if b == '_' && parse_x_escape_at(bs, i).is_some() {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("_x005F_")
             i += 1
+            start = i
         } else if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 {
+            if i > start { out.push_bytes(bs[start..i]) }
             push_x_escape_u16(mut out, b.to_u16())
             i += 1
+            start = i
         } else if b == 0xEFu8 && i + 2 < n && bs[i + 1] == 0xBFu8 && (bs[i + 2] == 0xBEu8 || bs[i + 2] == 0xBFu8) {
+            if i > start { out.push_bytes(bs[start..i]) }
             if bs[i + 2] == 0xBEu8 {
                 out.push_str("_xFFFE_")
             } else {
                 out.push_str("_xFFFF_")
             }
             i += 3
+            start = i
         } else {
-            out.push_byte(b)
             i += 1
         }
     }
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
 }
 
-/// Escape an XML attribute value strictly (`&`, `<`, `>`, `"`, `'`, `\t`, `\n`, `\r`,
-/// invalid XML 1.0 controls as `_xHHHH_`, and `U+FFFE`/`U+FFFF`).
+/// Escape an XML attribute value strictly using chunked slice copies (`&`, `<`, `>`, `"`, `'`,
+/// `\t`, `\n`, `\r`, invalid XML 1.0 controls as `_xHHHH_`, and `U+FFFE`/`U+FFFF`).
 priv fn write_ooxml_attr_value(mut out: std.bytes.Bytes, s: str) {
     let bs: [u8] = s
     let n = bs.len()
+    let start: u64 = 0
     let i: u64 = 0
     while i < n {
         let b = bs[i]
         if b == '&' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&amp;")
             i += 1
+            start = i
         } else if b == '<' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&lt;")
             i += 1
+            start = i
         } else if b == '>' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&gt;")
             i += 1
+            start = i
         } else if b == '"' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&quot;")
             i += 1
+            start = i
         } else if b == '\'' {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&apos;")
             i += 1
+            start = i
         } else if b == 0x09u8 {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&#x9;")
             i += 1
+            start = i
         } else if b == 0x0Au8 {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&#xA;")
             i += 1
+            start = i
         } else if b == 0x0Du8 {
+            if i > start { out.push_bytes(bs[start..i]) }
             out.push_str("&#xD;")
             i += 1
+            start = i
         } else if b < 0x20u8 {
+            if i > start { out.push_bytes(bs[start..i]) }
             push_x_escape_u16(mut out, b.to_u16())
             i += 1
+            start = i
         } else if b == 0xEFu8 && i + 2 < n && bs[i + 1] == 0xBFu8 && (bs[i + 2] == 0xBEu8 || bs[i + 2] == 0xBFu8) {
+            if i > start { out.push_bytes(bs[start..i]) }
             if bs[i + 2] == 0xBEu8 {
                 out.push_str("_xFFFE_")
             } else {
                 out.push_str("_xFFFF_")
             }
             i += 3
+            start = i
         } else {
-            out.push_byte(b)
             i += 1
         }
+    }
+    if start < n {
+        out.push_bytes(bs[start..n])
     }
 }
 

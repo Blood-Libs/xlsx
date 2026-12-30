@@ -52,7 +52,12 @@ pub fn CellRange.width(r: CellRange) -> u32 {
 }
 
 /// Append Excel column letters for a 0-based `col` (0 -> `"A"`, 25 -> `"Z"`, 26 -> `"AA"`, 16383 -> `"XFD"`).
+@inline
 priv fn push_col_letters(mut out: std.bytes.Bytes, col: u32) {
+    if col < 26u32 {
+        out.push_byte((65u32 + col).to_u8())
+        return
+    }
     let buf: [u8; 6] = [0u8; 6]
     let n: u64 = 0
     let num: u32 = col + 1
@@ -102,6 +107,7 @@ pub fn letters_to_col(letters: str) -> u32 fails { Error } {
 }
 
 /// Append an A1 cell reference (`(0, 0) -> "A1"`) into `out`.
+@inline
 priv fn push_cell_ref(mut out: std.bytes.Bytes, row: u32, col: u32) {
     push_col_letters(mut out, col)
     out.push_u64((row + 1).to_u64())
@@ -230,6 +236,7 @@ pub fn parse_range_ref(text: str) -> CellRange fails { Error } {
 }
 
 /// Validate a 0-based `(row, col)` against Excel's grid bounds.
+@inline
 priv fn check_cell_bounds(row: u32, col: u32) fails { Error } {
     if row >= MAX_ROWS {
         fail Error.InvalidDimension { reason: "row index exceeds Excel limit (1,048,576)" }

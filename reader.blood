@@ -30,6 +30,7 @@ priv struct SparseCell {
 }
 
 /// Pack a `(row, col)` cell coordinate into a single `u64` map key.
+@inline
 priv fn pack_coord(row: u32, col: u32) -> u64 {
     (row.to_u64() << 32u64) | col.to_u64()
 }
@@ -400,9 +401,74 @@ priv fn skip_element(mut s: xml.Scanner, context: str) fails { Error } {
 }
 
 /// Read all text/CDATA children of an already-opened `StartTag` until its matching `EndTag`.
+/// Fast-paths the common single-text-token case (`<v>123</v>`, `<t>abc</t>`) without allocating
+/// an intermediate `Bytes` buffer.
 priv fn read_element_text(mut s: xml.Scanner, context: str) -> str fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(64)
+    let .Some(tok1) = next_token(mut s)? else {
+        fail Error.UnexpectedEof { context: context.clone() }
+    }
+    if tok1.kind is .EndTag {
+        return ""
+    }
+    let first_str: Option<str> = .None
     let depth: u64 = 1
+    let buf1 = s.buffer()
+    match tok1.kind {
+        .Text => {
+            let content = tok1.content(buf1)
+            let s1: str = if std.bytes.find_byte(content, 0, content.len(), '&') == content.len() {
+                std.text.from_utf8_lossy(content)
+            } else {
+                xml.decode(content)
+            }
+            first_str = .Some(move s1)
+        },
+        .Cdata => {
+            first_str = .Some(std.text.from_utf8_lossy(tok1.content(buf1)))
+        },
+        .StartTag => {
+            depth = 2
+        },
+        _ => (),
+    }
+
+    // Fast path: 99% of `<v>` / `<t>` elements have one text/CDATA token followed immediately by EndTag.
+    if depth == 1 {
+        let .Some(tok2) = next_token(mut s)? else {
+            fail Error.UnexpectedEof { context: context.clone() }
+        }
+        if tok2.kind is .EndTag {
+            return first_str ?? ""
+        }
+        let out = std.bytes.Bytes.with_capacity(64)
+        if first_str is .Some(s1) {
+            out.push_str(s1)
+        }
+        let buf2 = s.buffer()
+        match tok2.kind {
+            .Text => xml.decode_into(tok2.content(buf2), mut out),
+            .Cdata => out.push_bytes(tok2.content(buf2)),
+            .StartTag => depth += 1,
+            .EndTag => depth -= 1,
+            _ => (),
+        }
+        while depth > 0 {
+            let .Some(tok) = next_token(mut s)? else {
+                fail Error.UnexpectedEof { context: context.clone() }
+            }
+            let buf = s.buffer()
+            match tok.kind {
+                .Text => xml.decode_into(tok.content(buf), mut out),
+                .Cdata => out.push_bytes(tok.content(buf)),
+                .StartTag => depth += 1,
+                .EndTag => depth -= 1,
+                _ => (),
+            }
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64)
     while depth > 0 {
         let .Some(tok) = next_token(mut s)? else {
             fail Error.UnexpectedEof { context: context.clone() }
@@ -614,8 +680,10 @@ priv fn parse_workbook_xml(
 
 /// Read an OOXML string item (`<si>` or `<is>`) supporting both plain `<t>` and rich-text `<r><t>`,
 /// skipping phonetic `<rPh>` runs, honoring `xml:space="preserve"`, and decoding `_xHHHH_` escapes.
+/// Avoids allocating an intermediate `Bytes` buffer for the common single-`<t>` case.
 priv fn read_ooxml_string_body(mut s: xml.Scanner, closing_tag: str) -> str fails { Error } {
-    let out = std.bytes.Bytes.with_capacity(32)
+    let single_run: Option<str> = .None
+    let multi_out: Option<std.bytes.Bytes> = .None
     let in_rph = false
     loop {
         let .Some(tok) = next_token(mut s)? else {
@@ -632,9 +700,7 @@ priv fn read_ooxml_string_body(mut s: xml.Scanner, closing_tag: str) -> str fail
                 }
             },
             .StartTag => {
-                if tok.named(buf, "rPh") {
-                    in_rph = true
-                } else if tok.named(buf, "t") && !in_rph {
+                if tok.named(buf, "t") && !in_rph {
                     let preserve = match attr_qualified_opt(tok, buf, "xml:space") {
                         .Some(v) => v == "preserve",
                         .None => match attr_local_opt(tok, buf, "space") {
@@ -647,9 +713,35 @@ priv fn read_ooxml_string_body(mut s: xml.Scanner, closing_tag: str) -> str fail
                         unescape_ooxml_string(raw)
                     } else {
                         let trimmed: view str = trim_ascii_xml_space(raw)
-                        unescape_ooxml_string(trimmed.to_owned())
+                        if trimmed.len() == raw.len() {
+                            unescape_ooxml_string(raw)
+                        } else {
+                            unescape_ooxml_string(trimmed.to_owned())
+                        }
                     }
-                    out.push_str(decoded)
+                    match move multi_out {
+                        .Some(out_buf) => {
+                            out_buf.push_str(decoded)
+                            multi_out = .Some(move out_buf)
+                        },
+                        .None => {
+                            match move single_run {
+                                .None => {
+                                    single_run = .Some(move decoded)
+                                    multi_out = .None
+                                },
+                                .Some(first) => {
+                                    let out_buf = std.bytes.Bytes.with_capacity(first.len() + decoded.len() + 16)
+                                    out_buf.push_str(first)
+                                    out_buf.push_str(decoded)
+                                    single_run = .None
+                                    multi_out = .Some(move out_buf)
+                                },
+                            }
+                        },
+                    }
+                } else if tok.named(buf, "rPh") {
+                    in_rph = true
                 }
             },
             .EmptyTag => {
@@ -658,13 +750,17 @@ priv fn read_ooxml_string_body(mut s: xml.Scanner, closing_tag: str) -> str fail
             _ => (),
         }
     }
-    std.bytes.Bytes.into_str_lossy(move out)
+    match multi_out {
+        .Some(out_buf) => std.bytes.Bytes.into_str_lossy(move out_buf),
+        .None => single_run ?? "",
+    }
 }
 
 /// Parse `xl/sharedStrings.xml`.
 priv fn parse_shared_strings_xml(bytes: [u8], opts: ReadOptions) -> Vec<str> fails { Error } {
     let s = open_scanner(bytes, opts.xml)
     let strings: Vec<str> = []
+    let preallocated = false
     while next_token(mut s)? is .Some(tok) {
         let buf = s.buffer()
         if tok.kind is .StartTag && tok.named(buf, "si") {
@@ -677,6 +773,16 @@ priv fn parse_shared_strings_xml(bytes: [u8], opts: ReadOptions) -> Vec<str> fai
             }
             let text = read_ooxml_string_body(mut s, "si")?
             strings.push(move text)
+        } else if !preallocated && tok.kind is .StartTag && tok.named(buf, "sst") {
+            preallocated = true
+            if attr_local_opt(tok, buf, "uniqueCount") is .Some(uc_s) {
+                if parse_u64_opt(uc_s) is .Some(uc) {
+                    let cap = std.num.min(uc, std.num.min(opts.max_shared_strings, 65_536u64))
+                    if cap > 0 {
+                        strings = Vec.with_capacity<str>(cap)
+                    }
+                }
+            }
         } else if tok.kind is .EmptyTag && tok.named(buf, "si") {
             if strings.len() >= opts.max_shared_strings {
                 fail Error.LimitExceeded {
@@ -1046,15 +1152,14 @@ priv fn is_plain_int_text(trimmed: str) -> bool {
 }
 
 priv fn parse_bool_cell(v: str) -> CellValue fails { Error } {
-    let trimmed: view str = trim_ascii_xml_space(v)
-    let ts = trimmed.to_owned()
+    let ts: view str = trim_ascii_xml_space(v)
     if ts.is_empty() { return .Empty }
     let bs: [u8] = ts
     let n = bs.len()
-    if ts == "0" || (n == 5 && std.bytes.eq_ignore_ascii_case(bs, 0, 5, "false")) {
+    if (n == 1 && bs[0] == '0') || (n == 5 && std.bytes.eq_ignore_ascii_case(bs, 0, 5, "false")) {
         return .Bool(false)
     }
-    if ts == "1" || (n == 4 && std.bytes.eq_ignore_ascii_case(bs, 0, 4, "true")) {
+    if (n == 1 && bs[0] == '1') || (n == 4 && std.bytes.eq_ignore_ascii_case(bs, 0, 4, "true")) {
         return .Bool(true)
     }
     fail Error.InvalidBool { value: v.clone() }
@@ -1075,8 +1180,7 @@ priv fn parse_v_value(
     }
     match type_attr {
         .Some("s") => {
-            let trimmed: view str = trim_ascii_xml_space(raw_v)
-            let ts = trimmed.to_owned()
+            let ts: view str = trim_ascii_xml_space(raw_v)
             if ts.is_empty() { return .Empty }
             let idx = try {
                 std.num.parse_u64(ts)?
@@ -1099,8 +1203,7 @@ priv fn parse_v_value(
             }
         },
         .Some("n") => {
-            let trimmed: view str = trim_ascii_xml_space(raw_v)
-            let ts = trimmed.to_owned()
+            let ts: view str = trim_ascii_xml_space(raw_v)
             if ts.is_empty() { return .Empty }
             if fmt_kind is .DateTime | .TimeDelta {
                 let x = try { std.num.parse_f64(ts)? } catch { _ => fail Error.InvalidNumber { value: raw_v.clone() } }
@@ -1115,8 +1218,7 @@ priv fn parse_v_value(
             .Float(x)
         },
         .None => {
-            let trimmed: view str = trim_ascii_xml_space(raw_v)
-            let ts = trimmed.to_owned()
+            let ts: view str = trim_ascii_xml_space(raw_v)
             if ts.is_empty() { return .Empty }
             if fmt_kind is .DateTime | .TimeDelta {
                 if parse_f64_opt(ts) is .Some(x) {
@@ -1135,6 +1237,28 @@ priv fn parse_v_value(
         },
         .Some(other) => fail Error.InvalidCellType { kind: other.clone() },
     }
+}
+
+/// Extract the three cell attributes (`r`, `s`, `t`) in a single attribute scan pass.
+priv fn scan_cell_attrs(tok: xml.Token, buf: [u8]) -> (Option<str>, u32, Option<str>) {
+    let r_opt: Option<str> = .None
+    let style_idx: u32 = 0u32
+    let t_opt: Option<str> = .None
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let loc = a.local(buf)
+        if loc.len() == 1 {
+            let b = loc[0]
+            if b == 'r' {
+                r_opt = .Some(a.value(buf))
+            } else if b == 's' {
+                style_idx = std.num.parse_u32(a.value(buf)) ?? 0u32
+            } else if b == 't' {
+                t_opt = .Some(a.value(buf))
+            }
+        }
+    }
+    (r_opt, style_idx, t_opt)
 }
 
 /// Parse a worksheet XML part (`xl/worksheets/sheetN.xml`).
@@ -1174,8 +1298,109 @@ priv fn parse_worksheet_xml(
         let buf = s.buffer()
         match tok.kind {
             .StartTag => {
+                // Hot path: `<c>` and `<row>` account for >99% of StartTags inside `<sheetData>`.
+                if in_sheet_data {
+                    if tok.named(buf, "c") {
+                        if sparse.len() >= opts.max_cells_per_sheet {
+                            fail Error.LimitExceeded {
+                                what: "cells_per_sheet",
+                                got: sparse.len() + 1,
+                                limit: opts.max_cells_per_sheet,
+                            }
+                        }
+                        let (r_opt, style_idx, type_attr) = scan_cell_attrs(tok, buf)
+                        let (cell_row, cell_col) = match r_opt {
+                            .Some(cref) => {
+                                let cc = parse_cell_ref(cref)?
+                                cur_row = cc.row
+                                cur_col = cc.col
+                                (cc.row, cc.col)
+                            },
+                            .None => (cur_row, cur_col),
+                        }
+                        cur_col += 1
+                        if style_idx > 0 {
+                            cell_styles.insert(pack_coord(cell_row, cell_col), style_idx)
+                        }
+
+                        let cell_val: CellValue = .Empty
+                        let has_inline = false
+                        loop {
+                            let .Some(ctok) = next_token(mut s)? else {
+                                fail Error.UnexpectedEof { context: "c" }
+                            }
+                            let cbuf = s.buffer()
+                            if ctok.kind is .EndTag && ctok.named(cbuf, "c") {
+                                break
+                            }
+                            if ctok.kind is .StartTag {
+                                if ctok.named(cbuf, "v") {
+                                    let raw_v = read_element_text(mut s, "v")?
+                                    if !has_inline {
+                                        cell_val = parse_v_value(raw_v, type_attr, style_idx, shared_strings, format_kinds, is_1904)?
+                                    }
+                                } else if ctok.named(cbuf, "is") {
+                                    let text = read_ooxml_string_body(mut s, "is")?
+                                    cell_val = .Str(move text)
+                                    has_inline = true
+                                } else if ctok.named(cbuf, "f") {
+                                    let ftype = attr_local_opt(ctok, cbuf, "t")
+                                    let si_opt: Option<u64> = match attr_local_opt(ctok, cbuf, "si") {
+                                        .Some(si_s) => parse_u64_opt(si_s),
+                                        .None => .None,
+                                    }
+                                    let ftext = unescape_ooxml_string(read_element_text(mut s, "f")?)
+                                    record_formula(cell_row, cell_col, ftype, si_opt, move ftext, mut shared_formulas, mut formulas)
+                                } else {
+                                    skip_element(mut s, "c-child")?
+                                }
+                            } else if ctok.kind is .EmptyTag {
+                                if ctok.named(cbuf, "f") {
+                                    let ftype = attr_local_opt(ctok, cbuf, "t")
+                                    let si_opt: Option<u64> = match attr_local_opt(ctok, cbuf, "si") {
+                                        .Some(si_s) => parse_u64_opt(si_s),
+                                        .None => .None,
+                                    }
+                                    record_formula(cell_row, cell_col, ftype, si_opt, "", mut shared_formulas, mut formulas)
+                                }
+                            }
+                        }
+
+                        if !(cell_val is .Empty) {
+                            if !has_bounds {
+                                min_r = cell_row
+                                max_r = cell_row
+                                min_c = cell_col
+                                max_c = cell_col
+                                has_bounds = true
+                            } else {
+                                if cell_row < min_r { min_r = cell_row }
+                                if cell_row > max_r { max_r = cell_row }
+                                if cell_col < min_c { min_c = cell_col }
+                                if cell_col > max_c { max_c = cell_col }
+                            }
+                            sparse.push(SparseCell { row: cell_row, col: cell_col, value: move cell_val })
+                        }
+                        continue
+                    } else if tok.named(buf, "row") {
+                        if attr_local_opt(tok, buf, "r") is .Some(r_attr) {
+                            cur_row = parse_row_attr(r_attr)?
+                        }
+                        cur_col = 0
+                        continue
+                    }
+                }
                 if tok.named(buf, "sheetData") {
                     in_sheet_data = true
+                    if sparse.is_empty() {
+                        if declared_dimension is .Some(dim) {
+                            let est = dim.height().to_u64() * dim.width().to_u64()
+                            let cap = std.num.min(est, std.num.min(opts.max_cells_per_sheet, 65_536u64))
+                            if cap > 0 {
+                                sparse = Vec.with_capacity<SparseCell>(cap)
+                            }
+                        }
+                    }
                 } else if tok.named(buf, "cols") {
                     in_cols = true
                 } else if tok.named(buf, "dimension") {
@@ -1216,99 +1441,35 @@ priv fn parse_worksheet_xml(
                 } else if tok.named(buf, "hyperlink") {
                     record_hyperlink(tok, buf, sheet_rels, mut hyperlinks)?
                     skip_element(mut s, "hyperlink")?
-                } else if tok.named(buf, "row") && in_sheet_data {
-                    if attr_local_opt(tok, buf, "r") is .Some(r_attr) {
-                        cur_row = parse_row_attr(r_attr)?
-                    }
-                    cur_col = 0
-                } else if tok.named(buf, "c") && in_sheet_data {
-                    if sparse.len() >= opts.max_cells_per_sheet {
-                        fail Error.LimitExceeded {
-                            what: "cells_per_sheet",
-                            got: sparse.len() + 1,
-                            limit: opts.max_cells_per_sheet,
-                        }
-                    }
-                    let (cell_row, cell_col) = match attr_local_opt(tok, buf, "r") {
-                        .Some(cref) => {
-                            let cc = parse_cell_ref(cref)?
-                            cur_row = cc.row
-                            cur_col = cc.col
-                            (cc.row, cc.col)
-                        },
-                        .None => (cur_row, cur_col),
-                    }
-                    cur_col += 1
-                    let style_idx: u32 = match attr_local_opt(tok, buf, "s") {
-                        .Some(sv) => std.num.parse_u32(sv) ?? 0u32,
-                        .None => 0u32,
-                    }
-                    let type_attr = attr_local_opt(tok, buf, "t")
-                    if style_idx > 0 {
-                        cell_styles.insert(pack_coord(cell_row, cell_col), style_idx)
-                    }
-
-                    let cell_val: CellValue = .Empty
-                    let has_inline = false
-                    loop {
-                        let .Some(ctok) = next_token(mut s)? else {
-                            fail Error.UnexpectedEof { context: "c" }
-                        }
-                        let cbuf = s.buffer()
-                        if ctok.kind is .EndTag && ctok.named(cbuf, "c") {
-                            break
-                        }
-                        if ctok.kind is .StartTag {
-                            if ctok.named(cbuf, "v") {
-                                let raw_v = read_element_text(mut s, "v")?
-                                if !has_inline {
-                                    cell_val = parse_v_value(raw_v, type_attr, style_idx, shared_strings, format_kinds, is_1904)?
-                                }
-                            } else if ctok.named(cbuf, "is") {
-                                let text = read_ooxml_string_body(mut s, "is")?
-                                cell_val = .Str(move text)
-                                has_inline = true
-                            } else if ctok.named(cbuf, "f") {
-                                let ftype = attr_local_opt(ctok, cbuf, "t")
-                                let si_opt: Option<u64> = match attr_local_opt(ctok, cbuf, "si") {
-                                    .Some(si_s) => parse_u64_opt(si_s),
-                                    .None => .None,
-                                }
-                                let ftext = unescape_ooxml_string(read_element_text(mut s, "f")?)
-                                record_formula(cell_row, cell_col, ftype, si_opt, move ftext, mut shared_formulas, mut formulas)
-                            } else {
-                                skip_element(mut s, "c-child")?
-                            }
-                        } else if ctok.kind is .EmptyTag {
-                            if ctok.named(cbuf, "f") {
-                                let ftype = attr_local_opt(ctok, cbuf, "t")
-                                let si_opt: Option<u64> = match attr_local_opt(ctok, cbuf, "si") {
-                                    .Some(si_s) => parse_u64_opt(si_s),
-                                    .None => .None,
-                                }
-                                record_formula(cell_row, cell_col, ftype, si_opt, "", mut shared_formulas, mut formulas)
-                            }
-                        }
-                    }
-
-                    if !(cell_val is .Empty) {
-                        if !has_bounds {
-                            min_r = cell_row
-                            max_r = cell_row
-                            min_c = cell_col
-                            max_c = cell_col
-                            has_bounds = true
-                        } else {
-                            if cell_row < min_r { min_r = cell_row }
-                            if cell_row > max_r { max_r = cell_row }
-                            if cell_col < min_c { min_c = cell_col }
-                            if cell_col > max_c { max_c = cell_col }
-                        }
-                        sparse.push(SparseCell { row: cell_row, col: cell_col, value: move cell_val })
-                    }
                 }
             },
             .EmptyTag => {
+                if in_sheet_data {
+                    if tok.named(buf, "c") {
+                        let (r_opt, style_idx, _) = scan_cell_attrs(tok, buf)
+                        let (cell_row, cell_col) = match r_opt {
+                            .Some(cref) => {
+                                let cc = parse_cell_ref(cref)?
+                                cur_row = cc.row
+                                cur_col = cc.col
+                                (cc.row, cc.col)
+                            },
+                            .None => (cur_row, cur_col),
+                        }
+                        cur_col += 1
+                        if style_idx > 0 {
+                            cell_styles.insert(pack_coord(cell_row, cell_col), style_idx)
+                        }
+                        continue
+                    } else if tok.named(buf, "row") {
+                        if attr_local_opt(tok, buf, "r") is .Some(r_attr) {
+                            cur_row = parse_row_attr(r_attr)?
+                        }
+                        cur_row += 1
+                        cur_col = 0
+                        continue
+                    }
+                }
                 if tok.named(buf, "dimension") {
                     if attr_local_opt(tok, buf, "ref") is .Some(rdim) {
                         declared_dimension = .Some(parse_range_ref(rdim)?)
@@ -1341,39 +1502,16 @@ priv fn parse_worksheet_xml(
                     }
                 } else if tok.named(buf, "hyperlink") {
                     record_hyperlink(tok, buf, sheet_rels, mut hyperlinks)?
-                } else if tok.named(buf, "row") && in_sheet_data {
-                    if attr_local_opt(tok, buf, "r") is .Some(r_attr) {
-                        cur_row = parse_row_attr(r_attr)?
-                    }
-                    cur_row += 1
-                    cur_col = 0
-                } else if tok.named(buf, "c") && in_sheet_data {
-                    let (cell_row, cell_col) = match attr_local_opt(tok, buf, "r") {
-                        .Some(cref) => {
-                            let cc = parse_cell_ref(cref)?
-                            cur_row = cc.row
-                            cur_col = cc.col
-                            (cc.row, cc.col)
-                        },
-                        .None => (cur_row, cur_col),
-                    }
-                    cur_col += 1
-                    if attr_local_opt(tok, buf, "s") is .Some(sv) {
-                        let style_idx = std.num.parse_u32(sv) ?? 0u32
-                        if style_idx > 0 {
-                            cell_styles.insert(pack_coord(cell_row, cell_col), style_idx)
-                        }
-                    }
                 }
             },
             .EndTag => {
-                if tok.named(buf, "sheetData") {
+                if in_sheet_data && tok.named(buf, "row") {
+                    cur_row += 1
+                    cur_col = 0
+                } else if tok.named(buf, "sheetData") {
                     in_sheet_data = false
                 } else if tok.named(buf, "cols") {
                     in_cols = false
-                } else if tok.named(buf, "row") && in_sheet_data {
-                    cur_row += 1
-                    cur_col = 0
                 }
             },
             _ => (),

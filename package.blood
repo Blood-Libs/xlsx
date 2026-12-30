@@ -1,7 +1,7 @@
 /// Pure-Blood OOXML (.xlsx) spreadsheet reader and writer (`caps: []`, `0 unsafe`).
 Package {
     name: "xlsx"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }]

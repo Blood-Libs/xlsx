@@ -28,6 +28,8 @@ pub struct WorksheetWriter {
     pub visibility: SheetVisibility
     priv cells: Vec<WriteCell>
     priv cell_index: std.SecureMap<u64, u64>
+    priv max_coord_key: u64
+    priv has_cells: bool
     priv col_widths: Vec<ColWidth>
     priv row_heights: std.SecureMap<u32, f64>
     priv freeze_pane: Option<FreezePane>
@@ -66,6 +68,8 @@ pub fn WorksheetWriter.new(name: str) -> WorksheetWriter fails { Error } {
         visibility: .Visible,
         cells: Vec.new<WriteCell>(),
         cell_index: std.SecureMap.with_key<u64, u64>(key),
+        max_coord_key: 0u64,
+        has_cells: false,
         col_widths: Vec.new<ColWidth>(),
         row_heights: std.SecureMap.with_key<u32, f64>(key),
         freeze_pane: .None,
@@ -84,6 +88,15 @@ priv fn put_cell(mut ws: WorksheetWriter, row: u32, col: u32, move kind: WriteCe
     check_cell_bounds(row, col)?
     let coord_key = pack_coord(row, col)
     let cell = WriteCell { row, col, kind, style }
+    // Monotonic row-major fast path: strictly greater coord_key cannot exist in cell_index yet.
+    if !ws.has_cells || coord_key > ws.max_coord_key {
+        let idx = ws.cells.len()
+        ws.cells.push(move cell)
+        ws.cell_index.insert(coord_key, idx)
+        ws.max_coord_key = coord_key
+        ws.has_cells = true
+        return
+    }
     match ws.cell_index.get_cloned(coord_key) {
         .Some(idx) => {
             ws.cells[idx] = move cell
@@ -461,10 +474,10 @@ priv struct SharedStringTable {
     priv total_count: u64
 }
 
-priv fn sst_new() -> SharedStringTable {
+priv fn sst_with_capacity(cap: u64) -> SharedStringTable {
     SharedStringTable {
-        index: std.SecureMap.with_key<str, u64>(writer_sip_key()),
-        strings: Vec.new<str>(),
+        index: std.SecureMap.with_key_and_capacity<str, u64>(writer_sip_key(), cap),
+        strings: Vec.with_capacity<str>(cap),
         total_count: 0,
     }
 }
@@ -1091,6 +1104,8 @@ priv fn build_worksheet_xml(
     let min_c: u32 = 0
     let max_r: u32 = 0
     let max_c: u32 = 0
+    let is_sorted = true
+    let prev_key: u64 = 0u64
 
     for i in 0..ws.cells.len() {
         let c = ws.cells[i]
@@ -1110,6 +1125,7 @@ priv fn build_worksheet_xml(
             .Formula { formula, cached } => .Formula { formula: formula.clone(), cached: cached.clone() },
             .Error { err } => .Error { err: err.clone() },
         }
+        let cur_key = pack_coord(c.row, c.col)
         if !has_bounds {
             min_r = c.row
             max_r = c.row
@@ -1117,25 +1133,31 @@ priv fn build_worksheet_xml(
             max_c = c.col
             has_bounds = true
         } else {
+            if cur_key < prev_key {
+                is_sorted = false
+            }
             if c.row < min_r { min_r = c.row }
             if c.row > max_r { max_r = c.row }
             if c.col < min_c { min_c = c.col }
             if c.col > max_c { max_c = c.col }
         }
+        prev_key = cur_key
         prepared.push(PreparedCell { row: c.row, col: c.col, style_id, kind: move pkind })
     }
 
-    prepared.sort_by { (a: PreparedCell, b: PreparedCell) -> Ordering =>
-        if a.row < b.row {
-            Ordering.Less
-        } else if a.row > b.row {
-            Ordering.Greater
-        } else if a.col < b.col {
-            Ordering.Less
-        } else if a.col > b.col {
-            Ordering.Greater
-        } else {
-            Ordering.Equal
+    if !is_sorted {
+        prepared.sort_by { (a: PreparedCell, b: PreparedCell) -> Ordering =>
+            if a.row < b.row {
+                Ordering.Less
+            } else if a.row > b.row {
+                Ordering.Greater
+            } else if a.col < b.col {
+                Ordering.Less
+            } else if a.col > b.col {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
         }
     }
 
@@ -1221,6 +1243,7 @@ priv fn build_worksheet_xml(
         out.push_str("<sheetData/>")
     } else {
         out.push_str("<sheetData>")
+        let has_row_heights = !ws.row_heights.is_empty()
         let in_row = false
         let current_row: u32 = 0
         for i in 0..prepared.len() {
@@ -1233,10 +1256,12 @@ priv fn build_worksheet_xml(
                 in_row = true
                 out.push_str("<row")
                 write_attr_u64(mut out, "r", (current_row + 1).to_u64())
-                if ws.row_heights.get_cloned(current_row) is .Some(ht) {
-                    out.push_str(" ht=\"")
-                    write_f64_str(mut out, ht)
-                    out.push_str("\" customHeight=\"1\"")
+                if has_row_heights {
+                    if ws.row_heights.get_cloned(current_row) is .Some(ht) {
+                        out.push_str(" ht=\"")
+                        write_f64_str(mut out, ht)
+                        out.push_str("\" customHeight=\"1\"")
+                    }
                 }
                 out.push_byte('>')
             }
@@ -1436,7 +1461,11 @@ pub fn WorkbookWriter.to_bytes(wb: WorkbookWriter) -> Vec<u8> fails { Error } {
     if wb.sheets.is_empty() {
         fail Error.EmptyWorkbook
     }
-    let sst = sst_new()
+    let total_cells: u64 = 0
+    for i in 0..wb.sheets.len() {
+        total_cells += wb.sheets[i].cells.len()
+    }
+    let sst = sst_with_capacity(std.num.min(total_cells / 2 + 16, 65_536u64))
     let styles = style_table_new()
     let sheet_xmls: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(wb.sheets.len())
     let sheet_rels_xmls: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(wb.sheets.len())
