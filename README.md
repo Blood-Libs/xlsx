@@ -1,7 +1,7 @@
 # xlsx (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/xlsx@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/xlsx@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood (`v0.0.26`) OOXML (`.xlsx`, ECMA-376) spreadsheet **reader and writer** operating strictly
@@ -166,24 +166,25 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `calamine` 0.41.0 + `rust_xlsxwriter` 0.107.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`9039308389520123502`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `calamine` 0.41.0 + `rust_xlsxwriter` 0.107.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`9039308389520123502`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Read a 3-sheet × 300-row × 6-column OOXML `.xlsx` (shared strings, numbers, booleans), then generate a 150×5 `.xlsx` workbook in memory, re-read it, and fold all cells into FNV-1a.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 2.014 ms/call | 2.072 ms/call | **Blood 1.03× faster** |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 3732 KiB | 4580 KiB | -19% |
-| **Native ELF binary** (stripped release) | 881.1 KiB | 2052.6 KiB | -57% |
-| **Release build time** (cold) | 8.3s | 33.9s | 4.1× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 3.272 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 758.1 KiB / **273.6 KiB** | N/A | Freestanding Blood only |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 445.0 KiB / **213.4 KiB** | N/A | Freestanding Blood only |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0` (2.48s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 1.684 ms/call | 2.090 ms/call | **Blood 1.24× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `2.014 ms` → **`1.684 ms`** | — | **1.20× faster** (1.37× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 3772 KiB | 4880 KiB | -23% |
+| **Native ELF binary** (stripped release) | 894.0 KiB | 2052.6 KiB | -56% |
+| **Release build time** (cold) | 4.2s | 19.2s | 4.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 2.380 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 777.0 KiB / **277.6 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 449.3 KiB / **214.3 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0` (2.58s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Blood edges out Rust natively (1.03×) with 57% smaller ELF and 19% lower RSS, and runs 100% freestanding in WASM32 (0 host imports). Rust `rust_xlsxwriter` calls `SystemTime::now()` on `Workbook::new()`, trapping in freestanding WASM unless its `wasm` feature is enabled (which adds 9 `wasm-bindgen`/`Date.now` host imports).
+> **Honest note:** In `v0.2.0`, SIMD XML escaping and shared-string optimizations improved throughput by 20% (`2.014 ms` → `1.684 ms`), putting Blood **1.24× faster natively** with 56% smaller ELF and 23% lower RSS. Blood runs 100% freestanding in WASM32 (`0` host imports), whereas Rust `rust_xlsxwriter` traps on `SystemTime::now()` unless its `wasm` feature adds 9 `wasm-bindgen` host imports.
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
