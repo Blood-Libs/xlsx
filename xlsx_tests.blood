@@ -1,0 +1,891 @@
+/// Comprehensive test suite for the pure-Blood `xlsx` OOXML reader and writer.
+namespace xlsx
+
+// ===========================================================================
+// 1. A1 coordinates, ranges, and shared-formula translation
+// ===========================================================================
+
+test "coords: col_to_letters and letters_to_col boundaries" {
+    assert col_to_letters(0) == "A"
+    assert col_to_letters(25) == "Z"
+    assert col_to_letters(26) == "AA"
+    assert col_to_letters(51) == "AZ"
+    assert col_to_letters(52) == "BA"
+    assert col_to_letters(701) == "ZZ"
+    assert col_to_letters(702) == "AAA"
+    assert col_to_letters(16383) == "XFD"
+
+    assert letters_to_col("A")? == 0
+    assert letters_to_col("z")? == 25
+    assert letters_to_col("AA")? == 26
+    assert letters_to_col("AZ")? == 51
+    assert letters_to_col("BA")? == 52
+    assert letters_to_col("ZZ")? == 701
+    assert letters_to_col("AAA")? == 702
+    assert letters_to_col("XFD")? == 16383
+    assert letters_to_col("xfd")? == 16383
+
+    // Round-trip key spans across the entire Excel column space.
+    for c in 0u32..800u32 {
+        assert letters_to_col(col_to_letters(c))? == c
+    }
+    for c in 16300u32..16384u32 {
+        assert letters_to_col(col_to_letters(c))? == c
+    }
+
+    // Overflow & invalid column strings.
+    assert (try letters_to_col("XFE")).is_err()
+    assert (try letters_to_col("")).is_err()
+    assert (try letters_to_col("A1")).is_err()
+    assert (try letters_to_col("123")).is_err()
+}
+
+test "coords: parse_cell_ref and parse_range_ref edge cases" {
+    assert parse_cell_ref("A1")? == CellCoord { row: 0, col: 0 }
+    assert parse_cell_ref("$$AA$$10")? == CellCoord { row: 9, col: 26 }
+    assert parse_cell_ref("xfd1048576")? == CellCoord { row: 1048575, col: 16383 }
+    assert format_cell_ref(0, 0) == "A1"
+    assert format_cell_ref(9, 26) == "AA10"
+    assert format_cell_ref(1048575, 16383) == "XFD1048576"
+
+    assert (try parse_cell_ref("")).is_err()
+    assert (try parse_cell_ref("A0")).is_err()
+    assert (try parse_cell_ref("A1048577")).is_err()
+    assert (try parse_cell_ref("XFE1")).is_err()
+    assert (try parse_cell_ref("123")).is_err()
+    assert (try parse_cell_ref("ABC")).is_err()
+    assert (try parse_cell_ref("A1B")).is_err()
+
+    // Single cell range and reversed range normalization.
+    assert parse_range_ref("B2")? == CellRange { start_row: 1, start_col: 1, end_row: 1, end_col: 1 }
+    assert parse_range_ref("C5:A1")? == CellRange { start_row: 0, start_col: 0, end_row: 4, end_col: 2 }
+    assert format_range_ref(CellRange.new(0, 0, 9, 26)) == "A1:AA10"
+    assert (try parse_range_ref("A1:B2:C3")).is_err()
+    assert (try parse_range_ref("")).is_err()
+}
+
+test "coords: shared formula reference translation" {
+    assert translate_shared_formula("A2+B2", 1, 0) == "A3+B3"
+    assert translate_shared_formula("$$A$$1+B2*$$C2+D$$2", 3, 2) == "$$A$$1+D5*$$C5+F$$2"
+    assert translate_shared_formula("SUM(A1:A10)", 0, 1) == "SUM(B1:B10)"
+    // Must not alter string literals, quoted sheet names, or function identifiers.
+    assert translate_shared_formula("IF(A1=\"B2\",'Sheet 1'!C1,LOG10(D1))", 2, 1)
+        == "IF(B3=\"B2\",'Sheet 1'!D3,LOG10(E3))"
+}
+
+// ===========================================================================
+// 2. Excel serial date/time conversions (1900 with leap bug & 1904)
+// ===========================================================================
+
+test "datetime: 1900 date system including Lotus 1-2-3 leap-year bug" {
+    // Day 0 is 1899-12-31 in Excel's 1900 system.
+    assert serial_to_datetime(0.0, false) == DateTimeParts.ymd(1899, 12, 31)
+    assert serial_to_datetime(1.0, false) == DateTimeParts.ymd(1900, 1, 1)
+    assert serial_to_datetime(59.0, false) == DateTimeParts.ymd(1900, 2, 28)
+    // Excel's infamous non-existent leap day 1900-02-29 at serial 60.
+    assert serial_to_datetime(60.0, false) == DateTimeParts.ymd(1900, 2, 29)
+    assert serial_to_datetime(61.0, false) == DateTimeParts.ymd(1900, 3, 1)
+    assert serial_to_datetime(366.0, false) == DateTimeParts.ymd(1900, 12, 31)
+    assert serial_to_datetime(367.0, false) == DateTimeParts.ymd(1901, 1, 1)
+    // Unix epoch 1970-01-01 = 25569.
+    assert serial_to_datetime(25569.0, false) == DateTimeParts.ymd(1970, 1, 1)
+    assert serial_to_datetime(44197.0, false) == DateTimeParts.ymd(2021, 1, 1)
+    // calamine reference example: 45943.541 -> 2025-10-13 12:59:02.400.
+    assert serial_to_datetime(45943.541, false) == DateTimeParts.ymd_hms_milli(2025, 10, 13, 12, 59, 2, 400)
+    // Maximum Excel date 9999-12-31.
+    assert serial_to_datetime(2958465.0, false) == DateTimeParts.ymd(9999, 12, 31)
+
+    // Inverse conversions.
+    assert date_to_serial(1899, 12, 31, false)? == 0.0
+    assert date_to_serial(1900, 1, 1, false)? == 1.0
+    assert date_to_serial(1900, 2, 28, false)? == 59.0
+    assert date_to_serial(1900, 2, 29, false)? == 60.0
+    assert date_to_serial(1900, 3, 1, false)? == 61.0
+    assert date_to_serial(1970, 1, 1, false)? == 25569.0
+    assert date_to_serial(2021, 1, 1, false)? == 44197.0
+    assert date_to_serial(9999, 12, 31, false)? == 2958465.0
+}
+
+test "datetime: 1904 date system and 1462-day offset" {
+    assert serial_to_datetime(0.0, true) == DateTimeParts.ymd(1904, 1, 1)
+    assert serial_to_datetime(59.0, true) == DateTimeParts.ymd(1904, 2, 29)
+    assert serial_to_datetime(60.0, true) == DateTimeParts.ymd(1904, 3, 1)
+    assert serial_to_datetime(24107.0, true) == DateTimeParts.ymd(1970, 1, 1)
+    assert serial_to_datetime(44481.5, true) == DateTimeParts.ymd_hms(2025, 10, 13, 12, 0, 0)
+
+    let s1900 = date_to_serial(2026, 12, 29, false)?
+    let s1904 = date_to_serial(2026, 12, 29, true)?
+    assert s1900 - s1904 == 1462.0
+    assert serial_to_datetime(s1900, false) == DateTimeParts.ymd(2026, 12, 29)
+    assert serial_to_datetime(s1904, true) == DateTimeParts.ymd(2026, 12, 29)
+    assert date_to_serial(1904, 1, 1, true)? == 0.0
+    assert date_to_serial(1970, 1, 1, true)? == 24107.0
+}
+
+test "datetime: leap years, midnight rollover, ISO parsing, and validation" {
+    let dates: Vec<DateTimeParts> = [
+        DateTimeParts.ymd_hms(1904, 2, 29, 0, 0, 0),
+        DateTimeParts.ymd_hms(1999, 12, 31, 23, 59, 59),
+        DateTimeParts.ymd_hms(2000, 2, 29, 12, 30, 15),
+        DateTimeParts.ymd_hms(2024, 2, 29, 6, 45, 30),
+        DateTimeParts.ymd_hms(2100, 3, 1, 8, 0, 0),
+        DateTimeParts.ymd_hms(2400, 2, 29, 18, 15, 45),
+        DateTimeParts.ymd_hms(9999, 12, 31, 23, 59, 59),
+    ]
+    for d in dates {
+        let s0 = datetime_to_serial(d, false)?
+        assert serial_to_datetime(s0, false) == d
+        let s4 = datetime_to_serial(d, true)?
+        assert serial_to_datetime(s4, true) == d
+    }
+
+    // Millisecond rounding around midnight: 0.864ms before midnight stays .999; 0.432ms rolls over to next day.
+    assert serial_to_datetime(44197.99999999, false) == DateTimeParts.ymd_hms_milli(2021, 1, 1, 23, 59, 59, 999)
+    assert serial_to_datetime(44197.999999995, false) == DateTimeParts.ymd(2021, 1, 2)
+
+    // ISO formatting and parsing.
+    assert DateTimeParts.ymd(2026, 12, 29).to_iso_string() == "2026-12-29"
+    assert DateTimeParts.ymd_hms(2026, 12, 29, 9, 5, 3).to_iso_string() == "2026-12-29T09:05:03"
+    assert DateTimeParts.ymd_hms_milli(2026, 12, 29, 9, 5, 3, 45).to_iso_string() == "2026-12-29T09:05:03.045"
+
+    let .Some(parsed_iso) = parse_iso_datetime("2025-10-13T12:00:00Z", false) else {
+        assert false
+        return
+    }
+    assert serial_to_datetime(parsed_iso, false) == DateTimeParts.ymd_hms(2025, 10, 13, 12, 0, 0)
+
+    // Invalid dates refused.
+    assert (try date_to_serial(1901, 2, 29, false)).is_err()
+    assert (try date_to_serial(2100, 2, 29, false)).is_err()
+    assert (try date_to_serial(1899, 12, 30, false)).is_err()
+    assert (try date_to_serial(1903, 12, 31, true)).is_err()
+    assert (try date_to_serial(2025, 13, 1, false)).is_err()
+    assert (try date_to_serial(2025, 4, 31, false)).is_err()
+    assert (try time_to_serial(24, 0, 0, 0)).is_err()
+}
+
+// ===========================================================================
+// 3. Number format classification (ported from calamine/src/formats.rs)
+// ===========================================================================
+
+test "formats: built-in date/time and custom format detection" {
+    // Built-in IDs 14..=22, 45, 47 are DateTime; 46 is TimeDelta; 0..13 are Other.
+    for id in 0u16..14u16 {
+        assert builtin_format_kind(id) == NumberFormatKind.Other
+    }
+    for id in 14u16..=22u16 {
+        assert builtin_format_kind(id) == NumberFormatKind.DateTime
+    }
+    assert builtin_format_kind(45) == NumberFormatKind.DateTime
+    assert builtin_format_kind(46) == NumberFormatKind.TimeDelta
+    assert builtin_format_kind(47) == NumberFormatKind.DateTime
+    assert builtin_format_kind(49) == NumberFormatKind.Other
+
+    // Custom DateTime formats (calamine suite).
+    let dt_formats: Vec<str> = [
+        "ha/p\\\\m",
+        "DD/MM/YY",
+        "H:MM:SS;@",
+        "m\"M\"d\"D\";@",
+        "*-yyyy-mm-dd",
+        "\"*\"yyyy\\-mm\\-dd",
+        "\"C:\\\"yyyy\\-mm\\-dd",
+        "aaa",
+        "AAAA",
+        "\\(aaa\\)",
+        "aaaa\\ h:mm",
+        "bb",
+        "bbbb",
+        "\"Year \"bbbb",
+        "e",
+        "E",
+        "g",
+        "ee",
+        "ggg",
+        "e\\+",
+        "[$-404]e",
+        "[$-411]ggge",
+        "dd/mm/yyyy hh:mm",
+    ]
+    for fmt in dt_formats {
+        assert detect_custom_number_format(fmt) == NumberFormatKind.DateTime
+    }
+
+    // Custom TimeDelta formats (calamine suite).
+    let td_formats: Vec<str> = [
+        "[h]",
+        "[m]",
+        "[ss]",
+        "[mm]",
+        "[s].000",
+        "[h]:mm:ss",
+        "[h]:mm;[=0]\\-",
+        "[>=100][Magenta][s].00",
+        "[Blue]\\+[h]:mm;[Red]\\-[h]:mm;[Green][h]:mm",
+    ]
+    for fmt in td_formats {
+        assert detect_custom_number_format(fmt) == NumberFormatKind.TimeDelta
+    }
+
+    // Non-date formats (calamine suite).
+    let other_formats: Vec<str> = [
+        "\\Y000000",
+        "0_ ;[Red]\\-0\\ ",
+        "#,##0.0####\" YMD\"",
+        "[>=100][Magenta].00",
+        "[>=100][Magenta]General",
+        "\"$\"#,##0_);[Red](\"$\"#,##0)",
+        "\"Y: \"0.00\"m\";\"Y: \"-0.00\"m\";\"Y: <num>m\";@",
+        "#,##0.00\\ _M\"H\"_);[Red]#,##0.00\\ _M\"S\"_)",
+        "0\"x\"*d",
+        "#,##0*y",
+        "*-#,##0",
+        "0.0\"*\"\" ms\"",
+        "\"SKU_\"000\" pcs\"",
+        "\\a\\a",
+        "0\\ \\a",
+        "\"aaa\"0",
+        "[$-411]0",
+        "0\\B",
+        "0\"b\"",
+        "[Blue]0",
+        "0\\e",
+        "0\\g",
+        "0\"e\"",
+        "General",
+        "0.0e+00",
+        "##0.0E-0",
+        "0.00E+00",
+        "\"$\"General",
+        "R$ #,##0.00",
+    ]
+    for fmt in other_formats {
+        assert detect_custom_number_format(fmt) == NumberFormatKind.Other
+    }
+}
+
+// ===========================================================================
+// 4. OOXML ST_Xstring escaping & unescaping
+// ===========================================================================
+
+test "xml_escape: control chars, literal _xHHHH_, and UTF-16 surrogates" {
+    assert unescape_ooxml_string("plain text") == "plain text"
+    assert unescape_ooxml_string("a_x000D_b") == "a\rb"
+    assert unescape_ooxml_string("_x005F_x0000_") == "_x0000_"
+    // UTF-16 surrogate pair for U+1F600 (😀): D83D DE00.
+    assert unescape_ooxml_string("hi _xD83D__xDE00_!") == "hi 😀!"
+    // Malformed / lone surrogate falls back cleanly to U+FFFD without panicking.
+    assert unescape_ooxml_string("_xD83D_ok") == "\u{FFFD}ok"
+    assert unescape_ooxml_string("_xDC00_ok") == "\u{FFFD}ok"
+
+    // Round-trip writer text escape + XML decode + unescape_ooxml_string.
+    let samples: Vec<str> = [
+        "Simples & <tag> > \"aspas\" 'ok'",
+        "Literal _x0000_ e _x000D_ e _x005F_ preservados",
+        "Controle:\u{0001}\u{0007}\u{000B}\u{000C}\r\n\tfim",
+        "Acentos PT-BR: coração, ação, São Paulo, ção, ü, ñ, 日本語, 🚀",
+    ]
+    for sample in samples {
+        let buf = std.bytes.Bytes.new()
+        write_ooxml_text(mut buf, sample)
+        let xml_decoded = xml.decode(buf.view_of())
+        let final_str = unescape_ooxml_string(xml_decoded)
+        assert final_str == sample
+    }
+}
+
+// ===========================================================================
+// 5. Full OOXML Writer -> Reader Round-Trip (complex multi-sheet workbook)
+// ===========================================================================
+
+test "roundtrip: multi-sheet workbook with all cell types, styles, formulas, dates, unicode, merges, links" {
+    let wb = WorkbookWriter.new()
+    wb.set_creator("Nerd Ofertas QA")
+    wb.set_title("Relatório Financeiro 2026")
+    wb.add_defined_name("TaxaImposto", "'Vendas BR'!$$E$$2", .None)
+
+    let header_style = Style.new()
+        .with_bold(true)
+        .with_italic(true)
+        .with_font_name("Arial")
+        .with_font_size(12.0)
+        .with_font_color("#FFFFFF")
+        .with_fill_color("1F4E78")
+        .with_border_all(.Thin, .Some("000000"))
+        .with_halign(.Center)
+        .with_valign(.Center)
+        .with_wrap_text(true)
+
+    let money_style = Style.new()
+        .with_num_format("R$ #,##0.00")
+        .with_halign(.Right)
+
+    let date_br_style = Style.new()
+        .with_num_format("dd/mm/yyyy hh:mm")
+
+    // Sheet 1: Vendas BR (Visible)
+    let s1 = WorksheetWriter.new("Vendas BR")?
+    s1.set_column_width(0, 28.5)?
+    s1.set_column_range_width(1, 4, 16.0)?
+    s1.set_row_height(0, 24.0)?
+    s1.set_freeze_panes(2, 1)?
+    s1.set_autofilter(1, 0, 5, 4)?
+
+    // Merged title banner across A1:E1.
+    s1.merge_range_str(0, 0, 0, 4, "Relatório de Vendas — São Paulo (Café & Açúcar)", .Some(header_style.clone()))?
+
+    // Header row (row 1).
+    s1.write_str_styled(1, 0, "Produto", header_style)?
+    s1.write_str_styled(1, 1, "Qtd", header_style)?
+    s1.write_str_styled(1, 2, "Preço", header_style)?
+    s1.write_str_styled(1, 3, "Ativo", header_style)?
+    s1.write_str_styled(1, 4, "Data", header_style)?
+
+    // Row 2: Shared string, Int, Float, Bool, DateTime.
+    s1.write_str(2, 0, "  Café Especial <100%> & \"Torra\"  ")?
+    s1.write_int(2, 1, 42)?
+    s1.write_float_styled(2, 2, 19.95, money_style)?
+    s1.write_bool(2, 3, true)?
+    s1.write_datetime_styled(2, 4, DateTimeParts.ymd_hms(2026, 12, 29, 14, 30, 0), date_br_style)?
+
+    // Row 3: Duplicate shared string (tests deduplication), negative int, integer-valued float, false, inline string.
+    s1.write_str(3, 0, "  Café Especial <100%> & \"Torra\"  ")?
+    s1.write_int(3, 1, -7)?
+    s1.write_float(3, 2, 100.0)?
+    s1.write_bool(3, 3, false)?
+    s1.write_inline_str(3, 4, "Inline: _x0000_ & ação \u{0007}ok")?
+
+    // Row 4: Formulas (with and without cached results) + Hyperlinks.
+    s1.write_formula_with_result(4, 1, "=SUM(B3:B4)", CellValue.Int(35), .None)?
+    s1.write_formula_with_result(4, 2, "C3*B3", CellValue.Float(837.9), .Some(money_style.clone()))?
+    s1.write_formula(4, 3, "IF(B3>0,\"OK\",\"NO\")")?
+    s1.write_url(4, 0, "https://blood-lang.org/docs?a=1&b=2", .Some("Site Blood"), .Some("Abrir docs"), .None)?
+    s1.write_internal_link(4, 4, "'Erros & Tipos'!A1", "Ver Erros", .None, .None)?
+
+    let _ = wb.push_worksheet(move s1)?
+
+    // Sheet 2: Erros & Tipos (Hidden) — all 7 standard errors + modern errors + built-in date ID.
+    let idx2 = wb.add_worksheet("Erros & Tipos")?
+    wb.with_worksheet(idx2) { mut s2 =>
+        s2.set_visibility(.Hidden)
+        s2.write_error(0, 0, .Div0)?
+        s2.write_error(0, 1, .Na)?
+        s2.write_error(0, 2, .Name)?
+        s2.write_error(0, 3, .Null)?
+        s2.write_error(0, 4, .Num)?
+        s2.write_error(0, 5, .Ref)?
+        s2.write_error(0, 6, .Value)?
+        s2.write_error(1, 0, .Spill)?
+        s2.write_error(1, 1, .Calc)?
+        // Built-in date format ID 14 (mm-dd-yy) with Excel's 1900-02-29 bug serial 60.0.
+        s2.write_serial_date(1, 2, 60.0, Style.new().with_num_format_id(14))?
+    }?
+
+    // Sheet 3: Internos (VeryHidden) — empty sheet.
+    let idx3 = wb.add_worksheet("Internos")?
+    wb.with_worksheet(idx3) { mut s3 =>
+        s3.set_visibility(.VeryHidden)
+    }?
+
+    // Serialize twice to verify deterministic byte-identical output.
+    let bytes1 = wb.to_bytes()?
+    let bytes2 = wb.to_bytes()?
+    assert bytes1.len() > 0
+    assert std.bytes.eq(bytes1.view_of(), bytes2.view_of())
+
+    // Read back with our reader!
+    let reader = Workbook.from_bytes(bytes1.view_of())?
+    assert !reader.is_1904_dates()
+    assert reader.sheet_count() == 3
+    let names = reader.sheet_names()
+    assert names[0] == "Vendas BR"
+    assert names[1] == "Erros & Tipos"
+    assert names[2] == "Internos"
+
+    let metas = reader.sheets()
+    assert metas[0].visibility == SheetVisibility.Visible
+    assert metas[1].visibility == SheetVisibility.Hidden
+    assert metas[2].visibility == SheetVisibility.VeryHidden
+
+    let dnames = reader.defined_names()
+    assert dnames.len() == 1
+    assert dnames[0].name == "TaxaImposto"
+    assert dnames[0].formula == "'Vendas BR'!$$E$$2"
+
+    // Verify sharedStrings deduplication: "  Café Especial <100%> & \"Torra\"  " written twice -> stored once!
+    let sst = reader.shared_strings()
+    let cafe_occurrences: u64 = 0
+    for i in 0..sst.len() {
+        if sst[i] == "  Café Especial <100%> & \"Torra\"  " {
+            cafe_occurrences += 1
+        }
+    }
+    assert cafe_occurrences == 1
+
+    // Inspect Sheet 1 thoroughly.
+    let ws1 = reader.worksheet("Vendas BR")?
+    assert ws1.merged_cells.len() == 1
+    assert ws1.merged_cells[0] == CellRange.new(0, 0, 0, 4)
+    assert ws1.auto_filter == .Some(CellRange.new(1, 0, 5, 4))
+    assert ws1.freeze_pane == .Some(FreezePane { row: 2, col: 1 })
+    assert ws1.col_widths.len() == 2
+    assert ws1.col_widths[0] == ColWidth { first_col: 0, last_col: 0, width: 28.5 }
+    assert ws1.col_widths[1] == ColWidth { first_col: 1, last_col: 4, width: 16.0 }
+
+    // Check cells by (row, col) and A1 ref.
+    assert ws1.cell_ref("A1")? is .Some(.Str("Relatório de Vendas — São Paulo (Café & Açúcar)"))
+    assert ws1.cell(2, 0) is .Some(.Str("  Café Especial <100%> & \"Torra\"  "))
+    assert ws1.cell(2, 1) is .Some(.Int(42))
+    assert ws1.cell(2, 2) == .Some(CellValue.Float(19.95))
+    assert ws1.cell(2, 3) is .Some(.Bool(true))
+    match ws1.cell(2, 4) {
+        .Some(.DateTime(serial)) => {
+            assert serial_to_datetime(serial, false) == DateTimeParts.ymd_hms(2026, 12, 29, 14, 30, 0)
+        },
+        _ => assert false,
+    }
+    assert ws1.cell(3, 0) is .Some(.Str("  Café Especial <100%> & \"Torra\"  "))
+    assert ws1.cell(3, 1) is .Some(.Int(-7))
+    assert ws1.cell(3, 2) == .Some(CellValue.Float(100.0))
+    assert ws1.cell(3, 3) is .Some(.Bool(false))
+    assert ws1.cell(3, 4) is .Some(.Str("Inline: _x0000_ & ação \u{0007}ok"))
+
+    // Formulas + cached values.
+    assert ws1.formula_ref("B5")? == .Some("SUM(B3:B4)")
+    assert ws1.cell_ref("B5")? is .Some(.Int(35))
+    assert ws1.formula(4, 2) == .Some("C3*B3")
+    assert ws1.cell(4, 2) == .Some(CellValue.Float(837.9))
+    assert ws1.formula(4, 3) == .Some("IF(B3>0,\"OK\",\"NO\")")
+    assert ws1.formula_count() == 3
+
+    // Hyperlinks (external + internal).
+    assert ws1.hyperlinks.len() == 2
+    assert ws1.hyperlinks[0].cell == CellCoord.new(4, 0)
+    assert ws1.hyperlinks[0].target == "https://blood-lang.org/docs?a=1&b=2"
+    assert !ws1.hyperlinks[0].is_internal
+    assert ws1.hyperlinks[0].tooltip == .Some("Abrir docs")
+    assert ws1.hyperlinks[1].cell == CellCoord.new(4, 4)
+    assert ws1.hyperlinks[1].target == "'Erros & Tipos'!A1"
+    assert ws1.hyperlinks[1].is_internal
+
+    // Verify style round-trip on A1 (header_style).
+    let a1_style_idx = ws1.style_index(0, 0)
+    assert a1_style_idx > 0
+    let parsed_styles = reader.styles()
+    let st = parsed_styles[a1_style_idx.to_u64()]
+    assert st.bold
+    assert st.italic
+    assert st.font_name == "Arial"
+    assert st.font_size == 12.0
+    assert st.font_color == .Some("FFFFFFFF")
+    assert st.fill_color == .Some("FF1F4E78")
+    assert st.borders.top.style == BorderStyle.Thin
+    assert st.borders.top.color == .Some("FF000000")
+    assert st.alignment.horizontal == HAlign.Center
+    assert st.alignment.vertical == VAlign.Center
+    assert st.alignment.wrap_text
+
+    // Inspect Sheet 2 (all errors + 1900-02-29).
+    let ws2 = reader.worksheet_at(1)?
+    assert ws2.cell(0, 0) is .Some(.Error(.Div0))
+    assert ws2.cell(0, 1) is .Some(.Error(.Na))
+    assert ws2.cell(0, 2) is .Some(.Error(.Name))
+    assert ws2.cell(0, 3) is .Some(.Error(.Null))
+    assert ws2.cell(0, 4) is .Some(.Error(.Num))
+    assert ws2.cell(0, 5) is .Some(.Error(.Ref))
+    assert ws2.cell(0, 6) is .Some(.Error(.Value))
+    assert ws2.cell(1, 0) is .Some(.Error(.Spill))
+    assert ws2.cell(1, 1) is .Some(.Error(.Calc))
+    match ws2.cell(1, 2) {
+        .Some(.DateTime(serial)) => {
+            assert serial == 60.0
+            assert serial_to_datetime(serial, false) == DateTimeParts.ymd(1900, 2, 29)
+        },
+        _ => assert false,
+    }
+
+    // Inspect Sheet 3 (empty sheet).
+    let ws3 = reader.worksheet("Internos")?
+    assert ws3.range.is_empty()
+    assert ws3.range.height() == 0
+    assert ws3.range.width() == 0
+}
+
+test "roundtrip: 1904 date system workbook" {
+    let wb = WorkbookWriter.new()
+    wb.set_date_system_1904(true)
+    let idx = wb.add_worksheet("Mac1904")?
+    wb.with_worksheet(idx) { mut ws =>
+        ws.write_datetime(0, 0, DateTimeParts.ymd(1904, 1, 1))?
+        ws.write_datetime(1, 0, DateTimeParts.ymd_hms(2025, 10, 13, 12, 30, 0))?
+    }?
+    let bytes = wb.to_bytes()?
+    let rd = Workbook.from_bytes(bytes.view_of())?
+    assert rd.is_1904_dates()
+    let rng = rd.worksheet_range("Mac1904")?
+    match rng.get(0, 0) {
+        .Some(.DateTime(s)) => {
+            assert s == 0.0
+            assert serial_to_datetime(s, true) == DateTimeParts.ymd(1904, 1, 1)
+        },
+        _ => assert false,
+    }
+    match rng.get(1, 0) {
+        .Some(.DateTime(s)) => {
+            assert serial_to_datetime(s, true) == DateTimeParts.ymd_hms(2025, 10, 13, 12, 30, 0)
+        },
+        _ => assert false,
+    }
+}
+
+// ===========================================================================
+// 6. Range iteration, CSV, and JSON export
+// ===========================================================================
+
+test "range: RowIter, for_each_row, CSV, JSON, and JSON records" {
+    let wb = WorkbookWriter.new()
+    let idx = wb.add_worksheet("Tabela")?
+    wb.with_worksheet(idx) { mut ws =>
+        ws.write_str(0, 0, "Nome")?
+        ws.write_str(0, 1, "Nota")?
+        ws.write_str(0, 2, "Obs")?
+        ws.write_str(1, 0, "Ana, Silva")?
+        ws.write_int(1, 1, 10)?
+        ws.write_str(1, 2, "Disse \"oi\"")?
+        ws.write_str(2, 0, "Bruno")?
+        ws.write_float(2, 1, 8.5)?
+        ws.write_bool(2, 2, true)?
+    }?
+    let bytes = wb.to_bytes()?
+    let rd = Workbook.from_bytes(bytes.view_of())?
+    let rng = rd.worksheet_range("Tabela")?
+
+    // Native `for row in rng.rows()` iterator.
+    let row_count: u64 = 0
+    for row in rng.rows() {
+        assert row.len() == 3
+        row_count += 1
+    }
+    assert row_count == 3
+
+    // Zero-copy `for_each_row`.
+    let sum_indices: u32 = 0
+    rng.for_each_row { r, cells =>
+        assert cells.len() == 3
+        sum_indices += r
+    }
+    assert sum_indices == 3
+
+    // RFC 4180 CSV.
+    let csv = rng.to_csv()
+    assert csv == "Nome,Nota,Obs\n\"Ana, Silva\",10,\"Disse \"\"oi\"\"\"\nBruno,8.5,true"
+
+    // Semicolon CSV (PT-BR).
+    let csv_semi = rng.to_csv_with_delimiter(';')
+    assert csv_semi == "Nome;Nota;Obs\nAna, Silva;10;\"Disse \"\"oi\"\"\"\nBruno;8.5;true"
+
+    // JSON array of arrays.
+    let json = rng.to_json()
+    assert json == "[[\"Nome\",\"Nota\",\"Obs\"],[\"Ana, Silva\",10,\"Disse \\\"oi\\\"\"],[\"Bruno\",8.5,true]]"
+
+    // JSON records.
+    let recs = rng.to_json_records()
+    assert recs == "[{\"Nome\":\"Ana, Silva\",\"Nota\":10,\"Obs\":\"Disse \\\"oi\\\"\"},{\"Nome\":\"Bruno\",\"Nota\":8.5,\"Obs\":true}]"
+}
+
+// ===========================================================================
+// 7. Real-world OOXML fixtures (rich text, shared formulas, Strict t="d",
+//    implicit cell coords, case-insensitive OPC paths, cellStyleXfs isolation)
+// ===========================================================================
+
+priv fn build_custom_xlsx_zip(
+    wb_xml: str,
+    wb_rels_xml: str,
+    sst_xml: Option<str>,
+    styles_xml: Option<str>,
+    sheet1_xml: str,
+) -> Vec<u8> fails { Error } {
+    let archive = zip.Archive.new()
+    put_zip_part(mut archive, "[Content_Types].xml",
+        "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>")?
+    put_zip_part(mut archive, "_rels/.rels",
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"/XL/Workbook.XML\"/></Relationships>")?
+    put_zip_part(mut archive, "xl/workbook.xml", wb_xml)?
+    put_zip_part(mut archive, "xl/_rels/workbook.xml.rels", wb_rels_xml)?
+    if sst_xml is .Some(s) {
+        put_zip_part(mut archive, "xl/sharedStrings.xml", s)?
+    }
+    if styles_xml is .Some(st) {
+        put_zip_part(mut archive, "xl/styles.xml", st)?
+    }
+    put_zip_part(mut archive, "xl/worksheets/sheet1.xml", sheet1_xml)?
+    zip.Archive.to_bytes(archive)
+}
+
+test "ooxml_compat: rich-text sst, rPh skipped, shared formulas, implicit coords, cellStyleXfs isolation" {
+    let wb_xml = "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><workbookPr date1904=\"0\"/><sheets><sheet name=\"Dados\" sheetId=\"1\" r:id=\"rId1\"/></sheets><extLst><ext uri=\"{x}\"><x15:workbookPr xmlns:x15=\"http://example.com\" date1904=\"1\"/></ext></extLst></workbook>"
+    let wb_rels = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"/xl/worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"
+    let sst_xml = "<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"4\" uniqueCount=\"4\"><si><r><rPr><b/></rPr><t>Olá </t></r><r><t xml:space=\"preserve\"> Mundo</t></r><rPh sb=\"0\" eb=\"1\"><t>PHONETIC</t></rPh></si><si><t>  trimmed\u{00A0}  </t></si><si/><si><t xml:space=\"preserve\">  kept  </t></si></sst>"
+    // cellStyleXfs has a date format xf that MUST NOT pollute cellXfs index 0!
+    let styles_xml = "<?xml version=\"1.0\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"yyyy/mm/dd\"/></numFmts><cellStyleXfs count=\"1\"><xf numFmtId=\"14\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs></styleSheet>"
+    let sheet1_xml = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"s\"><v>2</v></c><c r=\"D1\" t=\"s\"><v>3</v></c></row><row r=\"2\"><c r=\"A2\"><v>10</v></c><c r=\"B2\"><v>20</v></c><c r=\"C2\"><f t=\"shared\" ref=\"C2:C4\" si=\"0\">A2+B$$2</f><v>30</v></c></row><row r=\"3\"><c><v>100</v></c><c><v>200</v></c><c><f t=\"shared\" si=\"0\"/><v>120</v></c></row><row r=\"4\"><c r=\"A4\" t=\"d\"><v>2025-10-13</v></c><c r=\"B4\" s=\"1\"><v>45943</v></c><c r=\"C4\"><f t=\"shared\" si=\"0\"/><v>0</v></c><c r=\"D4\" t=\"b\"><v>TRUE</v></c><c r=\"E4\" t=\"b\"><v> false </v></c></row></sheetData></worksheet>"
+
+    let raw = build_custom_xlsx_zip(wb_xml, wb_rels, .Some(sst_xml), .Some(styles_xml), sheet1_xml)?
+    let wb = Workbook.from_bytes(raw.view_of())?
+
+    // `<extLst><x15:workbookPr date1904="1"/>` must be ignored.
+    assert !wb.is_1904_dates()
+
+    let ws = wb.worksheet("Dados")?
+    // Rich text `<r><t>` concatenated ("Olá" trimmed + " Mundo" preserved; `<rPh>` skipped).
+    assert ws.cell(0, 0) is .Some(.Str("Olá Mundo"))
+    // ASCII space trimmed, U+00A0 NBSP preserved.
+    assert ws.cell(0, 1) is .Some(.Str("trimmed\u{00A0}"))
+    // Empty `<si/>` -> empty string `""`.
+    assert ws.cell(0, 2) is .Some(.Str(""))
+    // `xml:space="preserve"` keeps leading and trailing spaces.
+    assert ws.cell(0, 3) is .Some(.Str("  kept  "))
+
+    // Implicit coordinates in row 3 (no `r` attr on `<c>`).
+    assert ws.cell(2, 0) is .Some(.Int(100))
+    assert ws.cell(2, 1) is .Some(.Int(200))
+    // cellStyleXfs did NOT corrupt cellXfs[0] -> 10 stays Int, not DateTime!
+    assert ws.cell(1, 0) is .Some(.Int(10))
+
+    // Shared formula anchor + translated derived cells.
+    assert ws.formula(1, 2) == .Some("A2+B$$2")
+    assert ws.formula(2, 2) == .Some("A3+B$$2")
+    assert ws.formula(3, 2) == .Some("A4+B$$2")
+
+    // Strict OOXML `t="d"` ISO date and custom `numFmtId="164"` date cell.
+    match ws.cell(3, 0) {
+        .Some(.DateTime(s)) => assert serial_to_datetime(s, false) == DateTimeParts.ymd(2025, 10, 13),
+        _ => assert false,
+    }
+    match ws.cell(3, 1) {
+        .Some(.DateTime(s)) => assert serial_to_datetime(s, false) == DateTimeParts.ymd(2025, 10, 13),
+        _ => assert false,
+    }
+    // XML Schema booleans (`TRUE`, ` false `).
+    assert ws.cell(3, 3) is .Some(.Bool(true))
+    assert ws.cell(3, 4) is .Some(.Bool(false))
+}
+
+// ===========================================================================
+// 8. Security: malformed ZIP/XML, XXE safety, zip-bomb, range-bomb, limits
+// ===========================================================================
+
+test "security: malformed zip, bad bool, and XXE non-expansion" {
+    // Random/truncated garbage fails with Error.Zip.
+    let bad_zip: [u8; 8] = [0x50u8, 0x4bu8, 0x03u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    match try Workbook.from_bytes(bad_zip) {
+        .Err(Error.Zip { .. }) => (),
+        _ => assert false,
+    }
+    let empty_buf: [u8; 0] = []
+    match try Workbook.from_bytes(empty_buf) {
+        .Err(Error.Zip { .. }) => (),
+        _ => assert false,
+    }
+
+    // Invalid boolean value in `t="b"` must be rejected.
+    let wb_xml = "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let wb_rels = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    let bad_bool_sheet = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"b\"><v>banana</v></c></row></sheetData></worksheet>"
+    let raw_bad_bool = build_custom_xlsx_zip(wb_xml, wb_rels, .None, .None, bad_bool_sheet)?
+    let wb_bad_bool = Workbook.from_bytes(raw_bad_bool.view_of())?
+    match try wb_bad_bool.worksheet("S") {
+        .Err(Error.InvalidBool { .. }) => (),
+        _ => assert false,
+    }
+
+    // XXE DOCTYPE entity must never be expanded; `&xxe;` stays literal.
+    let xxe_sheet = "<?xml version=\"1.0\"?><!DOCTYPE worksheet [<!ENTITY xxe \"SECRET\">]><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>&xxe;</t></is></c></row></sheetData></worksheet>"
+    let raw_xxe = build_custom_xlsx_zip(wb_xml, wb_rels, .None, .None, xxe_sheet)?
+    let wb_xxe = Workbook.from_bytes(raw_xxe.view_of())?
+    let ws_xxe = wb_xxe.worksheet("S")?
+    assert ws_xxe.cell(0, 0) is .Some(.Str("&xxe;"))
+}
+
+test "security: zip-bomb protection refuses oversized inflated XML" {
+    // Build a highly compressible worksheet (~200 KiB of spaces compresses to a few hundred bytes).
+    let big = std.bytes.Bytes.with_capacity(210_000)
+    big.push_str("<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>")
+    for _ in 0u64..200_000u64 {
+        big.push_byte('A')
+    }
+    big.push_str("</t></is></c></row></sheetData></worksheet>")
+    let big_str = std.bytes.Bytes.into_str_lossy(move big)
+
+    let wb_xml = "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Bomb\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let wb_rels = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    let bomb_zip = build_custom_xlsx_zip(wb_xml, wb_rels, .None, .None, big_str)?
+    // Compressed archive is tiny (< 4 KiB) while uncompressed XML is > 200 KiB.
+    assert bomb_zip.len() < 4_096
+
+    // Tight zip-bomb limit (max_entry_bytes = 32 KiB, max_inflated_bytes = 64 KiB) must refuse it!
+    let strict_opts = ReadOptions.default().with_zip_limits(64, 65_536, 32_768, 65_536)
+    match try Workbook.from_bytes_with(bomb_zip.view_of(), strict_opts) {
+        .Err(Error.Zip { err: zip.Error.EntryTooLarge { .. } }) => (),
+        .Err(Error.Zip { err: zip.Error.AggregateTooLarge { .. } }) => (),
+        .Err(Error.Zip { err: zip.Error.InflatedTooLarge { .. } }) => (),
+        _ => assert false,
+    }
+}
+
+test "security: range-bomb and resource limits (cells, strings, sheets)" {
+    // Range-bomb: just 2 cells at A1 and XFD1048576 -> dense grid would be 17 billion cells!
+    let wb_xml = "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sparse\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let wb_rels = "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    let sparse_sheet = "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"1048576\"><c r=\"XFD1048576\"><v>2</v></c></row></sheetData></worksheet>"
+    let raw_bomb = build_custom_xlsx_zip(wb_xml, wb_rels, .None, .None, sparse_sheet)?
+    let wb_bomb = Workbook.from_bytes(raw_bomb.view_of())?
+    match try wb_bomb.worksheet("Sparse") {
+        .Err(Error.LimitExceeded { what: "range_cells", .. }) => (),
+        _ => assert false,
+    }
+
+    // Shared strings cap enforced.
+    let wb_writer = WorkbookWriter.new()
+    let idx = wb_writer.add_worksheet("S1")?
+    wb_writer.with_worksheet(idx) { mut ws =>
+        ws.write_str(0, 0, "um")?
+        ws.write_str(1, 0, "dois")?
+        ws.write_str(2, 0, "três")?
+    }?
+    let small_xlsx = wb_writer.to_bytes()?
+    let tight_sst = ReadOptions { max_shared_strings: 2, ..ReadOptions.default() }
+    match try Workbook.from_bytes_with(small_xlsx.view_of(), tight_sst) {
+        .Err(Error.LimitExceeded { what: "shared_strings", .. }) => (),
+        _ => assert false,
+    }
+
+    let tight_cells = ReadOptions { max_cells_per_sheet: 2, ..ReadOptions.default() }
+    let wb_tight = Workbook.from_bytes_with(small_xlsx.view_of(), tight_cells)?
+    match try wb_tight.worksheet("S1") {
+        .Err(Error.LimitExceeded { what: "cells_per_sheet", .. }) => (),
+        _ => assert false,
+    }
+}
+
+test "writer: validation errors (empty workbook, bad names, duplicates, colors, non-finite)" {
+    let empty_wb = WorkbookWriter.new()
+    match try empty_wb.to_bytes() {
+        .Err(Error.EmptyWorkbook) => (),
+        _ => assert false,
+    }
+
+    // Forbidden sheet names.
+    assert (try WorksheetWriter.new("")).is_err()
+    assert (try WorksheetWriter.new("12345678901234567890123456789012")).is_err()
+    assert (try WorksheetWriter.new("A/B")).is_err()
+    assert (try WorksheetWriter.new("A:B")).is_err()
+    assert (try WorksheetWriter.new("'Leading")).is_err()
+    assert (try WorksheetWriter.new("Trailing'")).is_err()
+
+    // Case-insensitive duplicate sheet names rejected.
+    let wb = WorkbookWriter.new()
+    let _ = wb.add_worksheet("Resumo")?
+    match try wb.add_worksheet("resumo") {
+        .Err(Error.DuplicateSheetName { .. }) => (),
+        _ => assert false,
+    }
+
+    // Invalid float (NaN / Inf) and invalid color rejected.
+    let ws = WorksheetWriter.new("Teste")?
+    assert (try ws.write_float(0, 0, std.f64.NAN)).is_err()
+    assert (try ws.write_float(0, 0, std.f64.INFINITY)).is_err()
+    assert (try ws.merge_range(0, 0, 0, 0)).is_err()
+
+    let wb_bad_color = WorkbookWriter.new()
+    let bi = wb_bad_color.add_worksheet("Cor")?
+    wb_bad_color.with_worksheet(bi) { mut s =>
+        s.write_str_styled(0, 0, "x", Style.new().with_fill_color("ZZZZZZ"))?
+    }?
+    match try wb_bad_color.to_bytes() {
+        .Err(Error.InvalidColor { .. }) => (),
+        _ => assert false,
+    }
+}
+
+// ===========================================================================
+// 9. Extra calamine parity cases: properties, namespaces, backslashes, CDATA,
+//    non-zero origin ranges, cell overwrite, chartsheets, unknown error codes
+// ===========================================================================
+
+test "roundtrip: document properties, cell overwrite, and non-zero origin range" {
+    let wb = WorkbookWriter.new()
+    wb.set_creator("Alice Example")
+    wb.set_title("Planilha Teste & Métricas")
+    let idx = wb.add_worksheet("Offset")?
+    wb.with_worksheet(idx) { mut ws =>
+        // Write and overwrite the same cell (C3 = (2, 2)).
+        ws.write_int(2, 2, 111)?
+        ws.write_int(2, 2, 999)?
+        ws.write_str(4, 5, "F5")?
+    }?
+    let raw = wb.to_bytes()?
+    let rd = Workbook.from_bytes(raw.view_of())?
+    let props = rd.properties()
+    assert props.creator == .Some("Alice Example")
+    assert props.title == .Some("Planilha Teste & Métricas")
+    assert props.application == .Some("xlsx-blood")
+
+    let rng = rd.worksheet_range("Offset")?
+    assert rng.start() == .Some(CellCoord.new(2, 2))
+    assert rng.end() == .Some(CellCoord.new(4, 5))
+    assert rng.height() == 3
+    assert rng.width() == 4
+    // Outside origin returns .None; absolute and relative coordinates match.
+    assert rng.get(0, 0).is_none()
+    assert rng.get(2, 2) is .Some(.Int(999))
+    assert rng.get_relative(0, 0) is .Some(.Int(999))
+    assert rng.get(4, 5) is .Some(.Str("F5"))
+    assert rng.get_relative(2, 3) is .Some(.Str("F5"))
+    assert rng.get(3, 3) is .Some(.Empty)
+    assert rng.get(100, 100).is_none()
+}
+
+test "ooxml_compat: prefixed namespaces, backslashes, CDATA, empty s/v, whitespace v, custom error" {
+    let archive = zip.Archive.new()
+    put_zip_part(mut archive, "[Content_Types].xml",
+        "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>")?
+    put_zip_part(mut archive, "_rels\\.rels",
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl\\workbook.xml\"/></Relationships>")?
+    put_zip_part(mut archive, "xl\\workbook.xml",
+        "<?xml version=\"1.0\"?><x:workbook xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><x:sheets><x:sheet name=\"NS\" sheetId=\"1\" r:id=\"rId1\"/><x:sheet name=\"Grafico\" sheetId=\"2\" r:id=\"rId2\"/></x:sheets></x:workbook>")?
+    put_zip_part(mut archive, "xl\\_rels\\workbook.xml.rels",
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets\\sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet\" Target=\"chartsheets/sheet1.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>")?
+    put_zip_part(mut archive, "xl\\sharedStrings.xml",
+        "<?xml version=\"1.0\"?><x:sst xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"1\" uniqueCount=\"1\"><x:si><x:r><x:t><![CDATA[CDATA & <raw>]]></x:t></x:r></x:si></x:sst>")?
+    put_zip_part(mut archive, "xl\\worksheets\\sheet1.xml",
+        "<?xml version=\"1.0\"?><x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><x:sheetData><x:row r=\"1\"><x:c r=\"A1\" t=\"s\" s=\"\"><x:v> 0 </x:v></x:c><x:c r=\"B1\" t=\"s\"><x:v/></x:c><x:c r=\"C1\" t=\"n\"><x:v> 42.5 </x:v></x:c><x:c r=\"D1\" t=\"e\"><x:v>#CUSTOM!</x:v></x:c><x:c r=\"E1\" t=\"str\"><x:v><![CDATA[a<b&c]]></x:v></x:c></x:row></x:sheetData></x:worksheet>")?
+    let raw = zip.Archive.to_bytes(archive)
+
+    let wb = Workbook.from_bytes(raw.view_of())?
+    let metas = wb.sheets()
+    assert metas.len() == 2
+    assert metas[0].kind == SheetKind.Worksheet
+    assert metas[1].kind == SheetKind.Chartsheet
+
+    // Opening chartsheet or missing sheet fails cleanly with typed Error.
+    match try wb.worksheet("Grafico") {
+        .Err(Error.NotAWorksheet { .. }) => (),
+        _ => assert false,
+    }
+    match try wb.worksheet("NaoExiste") {
+        .Err(Error.SheetNotFound { .. }) => (),
+        _ => assert false,
+    }
+    match try wb.worksheet_at(99) {
+        .Err(Error.SheetIndexOutOfBounds { .. }) => (),
+        _ => assert false,
+    }
+
+    let ws = wb.worksheet("NS")?
+    assert ws.cell(0, 0) is .Some(.Str("CDATA & <raw>"))
+    assert ws.cell(0, 1) is .Some(.Empty)
+    assert ws.cell(0, 2) == .Some(CellValue.Float(42.5))
+    assert ws.cell(0, 3) == .Some(CellValue.Error(CellError.Other { code: "#CUSTOM!" }))
+    assert ws.cell(0, 4) is .Some(.Str("a<b&c"))
+}

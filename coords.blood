@@ -1,0 +1,369 @@
+/// Excel A1 coordinate parsing/formatting, cell ranges, and shared-formula translation.
+namespace xlsx
+
+/// Maximum number of rows allowed in an OOXML worksheet (`1..=1_048_576`).
+pub const MAX_ROWS: u32 = 1_048_576
+/// Maximum number of columns allowed in an OOXML worksheet (`A..=XFD`, 16,384 columns).
+pub const MAX_COLS: u32 = 16_384
+
+/// Zero-based `(row, col)` cell coordinate.
+@derive(Copy, Eq, Show)
+pub struct CellCoord {
+    pub row: u32
+    pub col: u32
+}
+
+/// Construct a zero-based `CellCoord`.
+pub fn CellCoord.new(row: u32, col: u32) -> CellCoord {
+    CellCoord { row, col }
+}
+
+/// Inclusive zero-based rectangular range of cells.
+@derive(Copy, Eq, Show)
+pub struct CellRange {
+    pub start_row: u32
+    pub start_col: u32
+    pub end_row: u32
+    pub end_col: u32
+}
+
+/// Construct a normalized `CellRange` (swapping corners if reversed).
+pub fn CellRange.new(r1: u32, c1: u32, r2: u32, c2: u32) -> CellRange {
+    let sr = if r1 <= r2 { r1 } else { r2 }
+    let er = if r1 <= r2 { r2 } else { r1 }
+    let sc = if c1 <= c2 { c1 } else { c2 }
+    let ec = if c1 <= c2 { c2 } else { c1 }
+    CellRange { start_row: sr, start_col: sc, end_row: er, end_col: ec }
+}
+
+/// Whether `(row, col)` falls inside `r` (inclusive).
+pub fn CellRange.contains(r: CellRange, row: u32, col: u32) -> bool {
+    row >= r.start_row && row <= r.end_row && col >= r.start_col && col <= r.end_col
+}
+
+/// Number of rows covered by `r`.
+pub fn CellRange.height(r: CellRange) -> u32 {
+    r.end_row - r.start_row + 1
+}
+
+/// Number of columns covered by `r`.
+pub fn CellRange.width(r: CellRange) -> u32 {
+    r.end_col - r.start_col + 1
+}
+
+/// Append Excel column letters for a 0-based `col` (0 -> `"A"`, 25 -> `"Z"`, 26 -> `"AA"`, 16383 -> `"XFD"`).
+priv fn push_col_letters(mut out: std.bytes.Bytes, col: u32) {
+    let buf: [u8; 6] = [0u8; 6]
+    let n: u64 = 0
+    let num: u32 = col + 1
+    while num > 0 {
+        let rem: u32 = (num - 1) % 26
+        buf[n] = (65u32 + rem).to_u8()
+        n += 1
+        num = (num - 1) / 26
+    }
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        out.push_byte(buf[i])
+    }
+}
+
+/// Convert a 0-based column index to Excel column letters (`0 -> "A"`, `26 -> "AA"`, `16383 -> "XFD"`).
+pub fn col_to_letters(col: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    push_col_letters(mut out, col)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parse Excel column letters (`"A"`..`"XFD"`, case-insensitive) into a 0-based column index.
+pub fn letters_to_col(letters: str) -> u32 fails { Error } {
+    let bs: [u8] = letters
+    let n = bs.len()
+    if n == 0 {
+        fail Error.InvalidCellRef { text: letters.clone() }
+    }
+    let col: u32 = 0
+    for i in 0..n {
+        let b = bs[i]
+        let digit: u32 = if b >= 'A' && b <= 'Z' {
+            (b - 'A').to_u32() + 1
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a').to_u32() + 1
+        } else {
+            fail Error.InvalidCellRef { text: letters.clone() }
+        }
+        col = col * 26 + digit
+        if col > MAX_COLS {
+            fail Error.InvalidCellRef { text: letters.clone() }
+        }
+    }
+    col - 1
+}
+
+/// Append an A1 cell reference (`(0, 0) -> "A1"`) into `out`.
+priv fn push_cell_ref(mut out: std.bytes.Bytes, row: u32, col: u32) {
+    push_col_letters(mut out, col)
+    out.push_u64((row + 1).to_u64())
+}
+
+/// Format a 0-based `(row, col)` as an A1 cell reference (`(0, 0) -> "A1"`, `(9, 26) -> "AA10"`).
+pub fn format_cell_ref(row: u32, col: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(12)
+    push_cell_ref(mut out, row, col)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Format a `CellRange` as `"A1:C5"` (or `"A1"` if single cell when `collapse_single` is true).
+pub fn format_range_ref(r: CellRange) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_cell_ref(mut out, r.start_row, r.start_col)
+    out.push_byte(':')
+    push_cell_ref(mut out, r.end_row, r.end_col)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Internal zero-copy cell reference parser over `bs[from..to]`.
+priv fn parse_cell_ref_slice(bs: [u8], from: u64, to: u64, err_text: str) -> CellCoord fails { Error } {
+    if from >= to {
+        fail Error.InvalidCellRef { text: err_text.clone() }
+    }
+    let i: u64 = from
+    if i < to && bs[i] == '$' {
+        i += 1
+    }
+    let col: u32 = 0
+    let has_col = false
+    while i < to {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            col = col * 26 + (b - 'A').to_u32() + 1
+            has_col = true
+        } else if b >= 'a' && b <= 'z' {
+            col = col * 26 + (b - 'a').to_u32() + 1
+            has_col = true
+        } else {
+            break
+        }
+        if col > MAX_COLS {
+            fail Error.InvalidCellRef { text: err_text.clone() }
+        }
+        i += 1
+    }
+    if !has_col {
+        fail Error.InvalidCellRef { text: err_text.clone() }
+    }
+    if i < to && bs[i] == '$' {
+        i += 1
+    }
+    let row: u32 = 0
+    let has_row = false
+    while i < to {
+        let b = bs[i]
+        if b >= '0' && b <= '9' {
+            row = row * 10 + (b - '0').to_u32()
+            has_row = true
+            if row > MAX_ROWS {
+                fail Error.InvalidCellRef { text: err_text.clone() }
+            }
+        } else {
+            fail Error.InvalidCellRef { text: err_text.clone() }
+        }
+        i += 1
+    }
+    if !has_row || row == 0 {
+        fail Error.InvalidCellRef { text: err_text.clone() }
+    }
+    CellCoord { row: row - 1, col: col - 1 }
+}
+
+/// Parse an A1-style cell reference (`"A1"`, `"$AA$10"`, `"xfd1048576"`) into a 0-based `CellCoord`.
+pub fn parse_cell_ref(text: str) -> CellCoord fails { Error } {
+    let bs: [u8] = text
+    parse_cell_ref_slice(bs, 0, bs.len(), text)?
+}
+
+/// Parse a 1-based row number attribute (such as `<row r="12">`) into a 0-based row index.
+pub fn parse_row_attr(text: str) -> u32 fails { Error } {
+    let bs: [u8] = text
+    let n = bs.len()
+    if n == 0 {
+        fail Error.InvalidCellRef { text: text.clone() }
+    }
+    let row: u32 = 0
+    for i in 0..n {
+        let b = bs[i]
+        if b >= '0' && b <= '9' {
+            row = row * 10 + (b - '0').to_u32()
+            if row > MAX_ROWS {
+                fail Error.InvalidCellRef { text: text.clone() }
+            }
+        } else {
+            fail Error.InvalidCellRef { text: text.clone() }
+        }
+    }
+    if row == 0 {
+        fail Error.InvalidCellRef { text: text.clone() }
+    }
+    row - 1
+}
+
+/// Parse an A1 range (`"A1"` or `"A1:D10"` or `"D10:A1"`) into a normalized `CellRange`.
+pub fn parse_range_ref(text: str) -> CellRange fails { Error } {
+    let bs: [u8] = text
+    let n = bs.len()
+    if n == 0 {
+        fail Error.InvalidRange { text: text.clone() }
+    }
+    let colon = std.bytes.find_byte(bs, 0, n, ':')
+    if colon == n {
+        let c = parse_cell_ref(text)?
+        return CellRange { start_row: c.row, start_col: c.col, end_row: c.row, end_col: c.col }
+    }
+    let second_colon = std.bytes.find_byte(bs, colon + 1, n, ':')
+    if second_colon != n {
+        fail Error.InvalidRange { text: text.clone() }
+    }
+    let a = parse_cell_ref_slice(bs, 0, colon, text)?
+    let b = parse_cell_ref_slice(bs, colon + 1, n, text)?
+    CellRange.new(a.row, a.col, b.row, b.col)
+}
+
+/// Validate a 0-based `(row, col)` against Excel's grid bounds.
+priv fn check_cell_bounds(row: u32, col: u32) fails { Error } {
+    if row >= MAX_ROWS {
+        fail Error.InvalidDimension { reason: "row index exceeds Excel limit (1,048,576)" }
+    }
+    if col >= MAX_COLS {
+        fail Error.InvalidDimension { reason: "column index exceeds Excel limit (16,384)" }
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || b == '.'
+}
+
+/// Translate relative cell references inside an OOXML shared formula by `(row_delta, col_delta)`.
+/// Absolute components (`$A`, `$1`), string literals (`"..."`), quoted sheet names (`'...'`),
+/// and function names (`SUM(...)`) are preserved unchanged.
+priv fn translate_shared_formula(formula: str, row_delta: i64, col_delta: i64) -> str {
+    if row_delta == 0 && col_delta == 0 {
+        return formula.clone()
+    }
+    let bs: [u8] = formula
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        // Skip double-quoted string literals ("" escapes a quote).
+        if b == '"' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = bs[i]
+                out.push_byte(c)
+                i += 1
+                if c == '"' {
+                    if i < n && bs[i] == '"' {
+                        out.push_byte('"')
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        // Skip single-quoted sheet names ('' escapes a quote).
+        if b == '\'' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = bs[i]
+                out.push_byte(c)
+                i += 1
+                if c == '\'' {
+                    if i < n && bs[i] == '\'' {
+                        out.push_byte('\'')
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        // A cell reference can only start when not immediately preceded by an identifier char.
+        let prev_is_ident = i > 0 && is_ident_char(bs[i - 1])
+        if !prev_is_ident && (b == '$' || is_ascii_alpha(b)) {
+            let p = i
+            let abs_col = false
+            if p < n && bs[p] == '$' {
+                abs_col = true
+                p += 1
+            }
+            let col_start = p
+            let col_val: u32 = 0
+            let col_ok = true
+            while p < n && is_ascii_alpha(bs[p]) {
+                let ch = bs[p]
+                let d: u32 = if ch >= 'A' && ch <= 'Z' {
+                    (ch - 'A').to_u32() + 1
+                } else {
+                    (ch - 'a').to_u32() + 1
+                }
+                col_val = col_val * 26 + d
+                if col_val > MAX_COLS {
+                    col_ok = false
+                    break
+                }
+                p += 1
+            }
+            let col_len = p - col_start
+            let abs_row = false
+            if col_ok && col_len > 0 && p < n && bs[p] == '$' {
+                abs_row = true
+                p += 1
+            }
+            let row_start = p
+            let row_val: u32 = 0
+            let row_ok = col_ok && col_len > 0
+            if row_ok {
+                while p < n && is_ascii_digit(bs[p]) {
+                    row_val = row_val * 10 + (bs[p] - '0').to_u32()
+                    if row_val > MAX_ROWS {
+                        row_ok = false
+                        break
+                    }
+                    p += 1
+                }
+            }
+            let row_len = p - row_start
+            let next_breaks = p >= n || (!is_ident_char(bs[p]) && bs[p] != '(' && bs[p] != '!')
+            if row_ok && row_len > 0 && row_val > 0 && next_breaks {
+                let new_col_i: i64 = (col_val - 1).to_i64() + (if abs_col { 0i64 } else { col_delta })
+                let new_row_i: i64 = (row_val - 1).to_i64() + (if abs_row { 0i64 } else { row_delta })
+                if new_col_i >= 0 && new_col_i < MAX_COLS.to_i64() && new_row_i >= 0 && new_row_i < MAX_ROWS.to_i64() {
+                    if abs_col { out.push_byte('$') }
+                    push_col_letters(mut out, new_col_i.to_u32())
+                    if abs_row { out.push_byte('$') }
+                    out.push_u64((new_row_i + 1).to_u64())
+                    i = p
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

@@ -1,0 +1,104 @@
+/// Error types and bounded reader configuration for the `xlsx` package.
+namespace xlsx
+
+/// Maximum number of shared strings allowed by default when reading `xl/sharedStrings.xml`.
+pub const DEFAULT_MAX_SHARED_STRINGS: u64 = 1_000_000
+/// Maximum number of cells read per worksheet by default.
+pub const DEFAULT_MAX_CELLS_PER_SHEET: u64 = 2_000_000
+/// Maximum dense grid cell count (`height * width`) allocated for a single `Range`.
+pub const DEFAULT_MAX_RANGE_CELLS: u64 = 5_000_000
+/// Maximum number of cell style (`xf`) records allowed in `xl/styles.xml`.
+pub const DEFAULT_MAX_STYLES: u64 = 65_536
+/// Maximum number of sheets allowed in a workbook.
+pub const DEFAULT_MAX_SHEETS: u64 = 1_024
+/// Maximum number of merged regions allowed per worksheet.
+pub const DEFAULT_MAX_MERGED_CELLS: u64 = 65_536
+
+/// Why reading, parsing, or building an `.xlsx` workbook failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// Underlying ZIP container failure (truncation, CRC mismatch, zip-bomb limit, etc.).
+    Zip { err: zip.Error }
+    /// Underlying XML 1.0 scanner failure.
+    Xml { err: xml.Error }
+    /// Required OPC part is absent from the ZIP archive.
+    MissingPart { path: str }
+    /// Referenced OPC relationship ID was not found in the `.rels` table.
+    MissingRelationship { id: str }
+    /// XML stream ended before an expected closing tag.
+    UnexpectedEof { context: str }
+    /// Invalid A1-style cell reference (e.g. `"1A"`, `"XFE1"`, `"A0"`).
+    InvalidCellRef { text: str }
+    /// Invalid A1-style range expression (e.g. `"A1:B2:C3"`).
+    InvalidRange { text: str }
+    /// Unknown cell `t` type attribute.
+    InvalidCellType { kind: str }
+    /// Invalid boolean cell text (`t="b"` expects `0`, `1`, `true`, or `false`).
+    InvalidBool { value: str }
+    /// Invalid numeric literal in a numeric cell or attribute.
+    InvalidNumber { value: str }
+    /// Shared string index in `<v>` exceeds the shared strings table length.
+    InvalidSharedStringIndex { index: u64 }
+    /// Unrecognized worksheet visibility state attribute.
+    InvalidSheetState { state: str }
+    /// Invalid worksheet name (empty, >31 chars, or forbidden characters).
+    InvalidSheetName { name: str }
+    /// Two worksheets share the same case-insensitive name.
+    DuplicateSheetName { name: str }
+    /// Requested worksheet name does not exist.
+    SheetNotFound { name: str }
+    /// Requested worksheet index is out of range.
+    SheetIndexOutOfBounds { index: u64, count: u64 }
+    /// Target sheet is a chartsheet/dialogsheet/macrosheet rather than a worksheet.
+    NotAWorksheet { name: str }
+    /// Safety limit exceeded (zip-bomb, cell-bomb, string-bomb, or style-bomb).
+    LimitExceeded { what: str, got: u64, limit: u64 }
+    /// Date or time component out of Excel's valid range.
+    InvalidDateTime { reason: str }
+    /// Invalid RGB/ARGB hexadecimal color string.
+    InvalidColor { value: str }
+    /// Invalid worksheet coordinate or range bounds.
+    InvalidDimension { reason: str }
+    /// Workbook writer has no worksheets to serialize.
+    EmptyWorkbook
+    /// Structural OOXML error.
+    Malformed { message: str }
+}
+
+/// Configurable security and resource limits for reading untrusted `.xlsx` archives.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    pub zip: zip.Options = zip.Options {}
+    pub xml: xml.Options = xml.Options {}
+    pub max_shared_strings: u64 = DEFAULT_MAX_SHARED_STRINGS
+    pub max_cells_per_sheet: u64 = DEFAULT_MAX_CELLS_PER_SHEET
+    pub max_range_cells: u64 = DEFAULT_MAX_RANGE_CELLS
+    pub max_styles: u64 = DEFAULT_MAX_STYLES
+    pub max_sheets: u64 = DEFAULT_MAX_SHEETS
+    pub max_merged_cells: u64 = DEFAULT_MAX_MERGED_CELLS
+}
+
+/// Default bounded reader options suitable for untrusted spreadsheets.
+pub fn ReadOptions.default() -> ReadOptions {
+    ReadOptions {}
+}
+
+/// Tighten all ZIP inflation limits in one step (useful against zip-bombs).
+pub fn ReadOptions.with_zip_limits(
+    move opts: ReadOptions,
+    max_entries: u64,
+    max_archive_bytes: u64,
+    max_entry_bytes: u64,
+    max_inflated_bytes: u64,
+) -> ReadOptions {
+    ReadOptions {
+        zip: zip.Options {
+            max_entries,
+            max_archive_bytes,
+            max_entry_bytes,
+            max_inflated_bytes,
+            max_inflate_bytes: max_entry_bytes,
+        },
+        ..move opts
+    }
+}

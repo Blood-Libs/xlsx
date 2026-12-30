@@ -1,0 +1,317 @@
+/// OOXML XML 1.0 escaping, ST_Xstring `_xHHHH_` codec, XML builder helpers, and pure SipKey derivation.
+namespace xlsx
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+/// Derive a deterministic 128-bit SipHash key from input bytes without needing `std.sys.Random`.
+/// Keeps the package 100% pure (`caps: []`) while protecting internal maps against HashDoS.
+priv fn derive_sip_key(seed: [u8]) -> std.crypto.SipKey {
+    let h0 = std.hash.wyhash(seed, 0x243f_6a88_85a3_08d3u64 ^ seed.len())
+    let h1 = std.hash.wyhash(seed, 0x1319_8a2e_0370_7344u64 ^ (h0 << 1u64))
+    let key: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut key, 0u64, h0)
+    std.bytes.store_u64_le_slice(mut key, 8u64, h1)
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Derive a fixed SipKey for maps built inside the writer (no untrusted input bytes yet).
+priv fn writer_sip_key() -> std.crypto.SipKey {
+    let key: [u8; 16] = [
+        0x78u8, 0x6cu8, 0x73u8, 0x78u8, 0x2du8, 0x62u8, 0x6cu8, 0x6fu8,
+        0x6fu8, 0x64u8, 0x2du8, 0x76u8, 0x30u8, 0x30u8, 0x32u8, 0x36u8,
+    ]
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Normalize an OPC ZIP member path: lowercase ASCII and convert `\` to `/`.
+priv fn normalize_opc_path(path: str) -> str {
+    let bs: [u8] = path
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bs[i]
+        if b == '\\' {
+            out.push_byte('/')
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Replace Windows backslashes `\` with forward slashes `/` while preserving case.
+priv fn slashes_to_forward(path: str) -> str {
+    let bs: [u8] = path
+    let n = bs.len()
+    let has_bs = for i in 0..n {
+        if bs[i] == '\\' { break true }
+    } else {
+        false
+    }
+    if !has_bs {
+        return path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bs[i]
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Resolve a relative OPC target against a base directory (such as `"xl/"` or `"xl/worksheets/"`).
+priv fn resolve_opc_target(base_dir: str, target: str) -> str {
+    let fwd_target = slashes_to_forward(target)
+    if fwd_target.starts_with("/") {
+        return fwd_target[1..fwd_target.len()].clone()
+    }
+    let combined = slashes_to_forward(base_dir)
+    combined.push(fwd_target)
+    // Collapse any `.` and `..` segments.
+    let segs: Vec<str> = []
+    let parts = combined.split("/")
+    for seg in move parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !segs.is_empty() {
+                let _ = segs.pop() ?? ""
+            }
+        } else {
+            segs.push(move seg)
+        }
+    }
+    std.text.join(segs, "/")
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+/// Parse an `_xHHHH_` escape at byte offset `idx` in `bs`, returning its 16-bit UTF-16 code unit.
+priv fn parse_x_escape_at(bs: [u8], idx: u64) -> Option<u16> {
+    if idx + 7 > bs.len() { return .None }
+    if bs[idx] != '_' || bs[idx + 1] != 'x' || bs[idx + 6] != '_' { return .None }
+    let d0 = hex_val(bs[idx + 2])
+    let d1 = hex_val(bs[idx + 3])
+    let d2 = hex_val(bs[idx + 4])
+    let d3 = hex_val(bs[idx + 5])
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return .None }
+    let v: u32 = (d0.to_u32() << 12u32) | (d1.to_u32() << 8u32) | (d2.to_u32() << 4u32) | d3.to_u32()
+    .Some(v.to_u16())
+}
+
+/// Decode OOXML `ST_Xstring` `_xHHHH_` escapes (including UTF-16 surrogate pairs) back to UTF-8.
+pub fn unescape_ooxml_string(original: str) -> str {
+    let bs: [u8] = original
+    let n = bs.len()
+    if n < 7 {
+        return original.clone()
+    }
+    let first = std.bytes.find_byte(bs, 0, n, '_')
+    if first == n {
+        return original.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let changed = false
+    while i < n {
+        if bs[i] == '_' {
+            if parse_x_escape_at(bs, i) is .Some(unit) {
+                changed = true
+                i += 7
+                let u = unit.to_u32()
+                if u >= 0xD800 && u <= 0xDBFF {
+                    if parse_x_escape_at(bs, i) is .Some(low_u16) {
+                        let low = low_u16.to_u32()
+                        if low >= 0xDC00 && low <= 0xDFFF {
+                            let cp: u32 = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                            let _ = out.push_scalar(cp)
+                            i += 7
+                            continue
+                        }
+                    }
+                    let _ = out.push_scalar(0xFFFDu32)
+                } else if u >= 0xDC00 && u <= 0xDFFF {
+                    let _ = out.push_scalar(0xFFFDu32)
+                } else {
+                    let _ = out.push_scalar(u)
+                }
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    if !changed {
+        return original.clone()
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_x_escape_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_str("_x")
+    out.push_byte(HEX_UPPER[((v >> 12u16) & 15u16).to_u64()])
+    out.push_byte(HEX_UPPER[((v >> 8u16) & 15u16).to_u64()])
+    out.push_byte(HEX_UPPER[((v >> 4u16) & 15u16).to_u64()])
+    out.push_byte(HEX_UPPER[(v & 15u16).to_u64()])
+    out.push_byte('_')
+}
+
+/// Escape an OOXML text node:
+/// - Literal `_xHHHH_` sequences get their leading `_` encoded as `_x005F_` so round-trip is lossless.
+/// - XML specials `&`, `<`, `>` become `&amp;`, `&lt;`, `&gt;`.
+/// - Control characters `0x00..=0x1F` (except `\t` and `\n`), `\r`, and non-characters `U+FFFE`/`U+FFFF`
+///   are encoded as `_xHHHH_` per ECMA-376 ST_Xstring (so XML 1.0 remains 100% valid!).
+priv fn write_ooxml_text(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == '&' {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == '<' {
+            out.push_str("&lt;")
+            i += 1
+        } else if b == '>' {
+            out.push_str("&gt;")
+            i += 1
+        } else if b == '_' && parse_x_escape_at(bs, i).is_some() {
+            out.push_str("_x005F_")
+            i += 1
+        } else if b < 0x20u8 && b != 0x09u8 && b != 0x0Au8 {
+            push_x_escape_u16(mut out, b.to_u16())
+            i += 1
+        } else if b == 0xEFu8 && i + 2 < n && bs[i + 1] == 0xBFu8 && (bs[i + 2] == 0xBEu8 || bs[i + 2] == 0xBFu8) {
+            if bs[i + 2] == 0xBEu8 {
+                out.push_str("_xFFFE_")
+            } else {
+                out.push_str("_xFFFF_")
+            }
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+/// Escape an XML attribute value strictly (`&`, `<`, `>`, `"`, `'`, `\t`, `\n`, `\r`,
+/// invalid XML 1.0 controls as `_xHHHH_`, and `U+FFFE`/`U+FFFF`).
+priv fn write_ooxml_attr_value(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == '&' {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == '<' {
+            out.push_str("&lt;")
+            i += 1
+        } else if b == '>' {
+            out.push_str("&gt;")
+            i += 1
+        } else if b == '"' {
+            out.push_str("&quot;")
+            i += 1
+        } else if b == '\'' {
+            out.push_str("&apos;")
+            i += 1
+        } else if b == 0x09u8 {
+            out.push_str("&#x9;")
+            i += 1
+        } else if b == 0x0Au8 {
+            out.push_str("&#xA;")
+            i += 1
+        } else if b == 0x0Du8 {
+            out.push_str("&#xD;")
+            i += 1
+        } else if b < 0x20u8 {
+            push_x_escape_u16(mut out, b.to_u16())
+            i += 1
+        } else if b == 0xEFu8 && i + 2 < n && bs[i + 1] == 0xBFu8 && (bs[i + 2] == 0xBEu8 || bs[i + 2] == 0xBFu8) {
+            if bs[i + 2] == 0xBEu8 {
+                out.push_str("_xFFFE_")
+            } else {
+                out.push_str("_xFFFF_")
+            }
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+/// Whether `s` begins or ends with XML whitespace and therefore needs `xml:space="preserve"`.
+priv fn needs_space_preserve(s: str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len()
+    if n == 0 { return false }
+    let first = bs[0]
+    let last = bs[n - 1]
+    first == ' ' || first == '\t' || first == '\n' || first == '\r'
+        || last == ' ' || last == '\t' || last == '\n' || last == '\r'
+}
+
+/// Trim ASCII XML whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) from both ends, preserving NBSP.
+priv fn trim_ascii_xml_space(s: str) -> view str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let start: u64 = 0
+    while start < n && is_ascii_space(bs[start]) {
+        start += 1
+    }
+    let end: u64 = n
+    while end > start && is_ascii_space(bs[end - 1]) {
+        end -= 1
+    }
+    s[start..end]
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Append the standard OOXML XML declaration.
+priv fn write_xml_decl(mut out: std.bytes.Bytes) {
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+}
+
+/// Append ` name="escaped"` to an open XML tag.
+priv fn write_attr(mut out: std.bytes.Bytes, name: str, val: str) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    write_ooxml_attr_value(mut out, val)
+    out.push_byte('"')
+}
+
+/// Append ` name="123"` to an open XML tag.
+priv fn write_attr_u64(mut out: std.bytes.Bytes, name: str, val: u64) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    out.push_u64(val)
+    out.push_byte('"')
+}
+
+/// Append a formatted finite `f64` shortest round-trip representation into `out`.
+priv fn write_f64_str(mut out: std.bytes.Bytes, v: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, v)
+    out.push_str(s)
+}

@@ -1,0 +1,1494 @@
+/// Deterministic OOXML (`.xlsx`) workbook and worksheet writer (`caps: []`, `0 unsafe`).
+/// Produces standards-compliant OOXML archives compressed via `pkg/zip`.
+namespace xlsx
+
+priv enum WriteCellKind {
+    Blank
+    SharedStr { text: str }
+    InlineStr { text: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Bool { value: bool }
+    DateTime { parts: DateTimeParts }
+    SerialDate { serial: f64 }
+    Formula { formula: str, cached: CellValue }
+    Error { err: CellError }
+}
+
+priv struct WriteCell {
+    priv row: u32
+    priv col: u32
+    priv kind: WriteCellKind
+    priv style: Option<Style>
+}
+
+/// Builder for one worksheet inside a [[WorkbookWriter]].
+pub struct WorksheetWriter {
+    pub name: str
+    pub visibility: SheetVisibility
+    priv cells: Vec<WriteCell>
+    priv cell_index: std.SecureMap<u64, u64>
+    priv col_widths: Vec<ColWidth>
+    priv row_heights: std.SecureMap<u32, f64>
+    priv freeze_pane: Option<FreezePane>
+    priv auto_filter: Option<CellRange>
+    priv merged_ranges: Vec<CellRange>
+    priv hyperlinks: Vec<Hyperlink>
+}
+
+/// Validate a worksheet tab name against Excel's rules (1..=31 chars, no `\ / ? * [ ] :`,
+/// no leading or trailing `'`).
+pub fn validate_sheet_name(name: str) fails { Error } {
+    if name.is_empty() {
+        fail Error.InvalidSheetName { name: name.clone() }
+    }
+    let char_count: u64 = 0
+    for cp in name.chars() {
+        char_count += 1
+        if char_count > 31 {
+            fail Error.InvalidSheetName { name: name.clone() }
+        }
+        if cp == '\\' || cp == '/' || cp == '?' || cp == '*' || cp == '[' || cp == ']' || cp == ':' {
+            fail Error.InvalidSheetName { name: name.clone() }
+        }
+    }
+    if name.starts_with("'") || name.ends_with("'") {
+        fail Error.InvalidSheetName { name: name.clone() }
+    }
+}
+
+/// Create a new empty worksheet with a validated Excel tab name.
+pub fn WorksheetWriter.new(name: str) -> WorksheetWriter fails { Error } {
+    validate_sheet_name(name)?
+    let key = writer_sip_key()
+    WorksheetWriter {
+        name: name.clone(),
+        visibility: .Visible,
+        cells: Vec.new<WriteCell>(),
+        cell_index: std.SecureMap.with_key<u64, u64>(key),
+        col_widths: Vec.new<ColWidth>(),
+        row_heights: std.SecureMap.with_key<u32, f64>(key),
+        freeze_pane: .None,
+        auto_filter: .None,
+        merged_ranges: Vec.new<CellRange>(),
+        hyperlinks: Vec.new<Hyperlink>(),
+    }
+}
+
+/// Set worksheet tab visibility (`Visible`, `Hidden`, or `VeryHidden`).
+pub fn WorksheetWriter.set_visibility(mut ws: WorksheetWriter, visibility: SheetVisibility) {
+    ws.visibility = visibility
+}
+
+priv fn put_cell(mut ws: WorksheetWriter, row: u32, col: u32, move kind: WriteCellKind, move style: Option<Style>) fails { Error } {
+    check_cell_bounds(row, col)?
+    let coord_key = pack_coord(row, col)
+    let cell = WriteCell { row, col, kind, style }
+    match ws.cell_index.get_cloned(coord_key) {
+        .Some(idx) => {
+            ws.cells[idx] = move cell
+        },
+        .None => {
+            let idx = ws.cells.len()
+            ws.cells.push(move cell)
+            ws.cell_index.insert(coord_key, idx)
+        },
+    }
+}
+
+/// Write a shared string cell (deduplicated into `xl/sharedStrings.xml`).
+pub fn WorksheetWriter.write_str(mut ws: WorksheetWriter, row: u32, col: u32, text: str) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.SharedStr { text: text.clone() }, .None)?
+}
+
+/// Write a styled shared string cell.
+pub fn WorksheetWriter.write_str_styled(mut ws: WorksheetWriter, row: u32, col: u32, text: str, style: Style) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.SharedStr { text: text.clone() }, .Some(style.clone()))?
+}
+
+/// Write an inline string cell (`t="inlineStr"`, stored directly inside the worksheet XML).
+pub fn WorksheetWriter.write_inline_str(mut ws: WorksheetWriter, row: u32, col: u32, text: str) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.InlineStr { text: text.clone() }, .None)?
+}
+
+/// Write a styled inline string cell (`t="inlineStr"`).
+pub fn WorksheetWriter.write_inline_str_styled(mut ws: WorksheetWriter, row: u32, col: u32, text: str, style: Style) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.InlineStr { text: text.clone() }, .Some(style.clone()))?
+}
+
+/// Write a 64-bit signed integer cell.
+pub fn WorksheetWriter.write_int(mut ws: WorksheetWriter, row: u32, col: u32, value: i64) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Int { value }, .None)?
+}
+
+/// Write a styled 64-bit signed integer cell.
+pub fn WorksheetWriter.write_int_styled(mut ws: WorksheetWriter, row: u32, col: u32, value: i64, style: Style) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Int { value }, .Some(style.clone()))?
+}
+
+/// Write a finite floating-point cell (rejects NaN and Infinity, which Excel does not support in `<v>`).
+pub fn WorksheetWriter.write_float(mut ws: WorksheetWriter, row: u32, col: u32, value: f64) fails { Error } {
+    if !std.f64.is_finite(value) {
+        fail Error.InvalidNumber { value: "non-finite float (NaN/Inf)" }
+    }
+    put_cell(mut ws, row, col, WriteCellKind.Float { value }, .None)?
+}
+
+/// Write a styled finite floating-point cell.
+pub fn WorksheetWriter.write_float_styled(mut ws: WorksheetWriter, row: u32, col: u32, value: f64, style: Style) fails { Error } {
+    if !std.f64.is_finite(value) {
+        fail Error.InvalidNumber { value: "non-finite float (NaN/Inf)" }
+    }
+    put_cell(mut ws, row, col, WriteCellKind.Float { value }, .Some(style.clone()))?
+}
+
+/// Write a boolean cell (`t="b"`).
+pub fn WorksheetWriter.write_bool(mut ws: WorksheetWriter, row: u32, col: u32, value: bool) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Bool { value }, .None)?
+}
+
+/// Write a styled boolean cell (`t="b"`).
+pub fn WorksheetWriter.write_bool_styled(mut ws: WorksheetWriter, row: u32, col: u32, value: bool, style: Style) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Bool { value }, .Some(style.clone()))?
+}
+
+/// Write a calendar date/time cell, applying `"yyyy-mm-dd"` (date-only) or `"yyyy-mm-dd hh:mm:ss"`.
+pub fn WorksheetWriter.write_datetime(mut ws: WorksheetWriter, row: u32, col: u32, parts: DateTimeParts) fails { Error } {
+    let has_time = parts.hour != 0 || parts.minute != 0 || parts.second != 0 || parts.millisecond != 0
+    let fmt = if has_time { "yyyy-mm-dd hh:mm:ss" } else { "yyyy-mm-dd" }
+    let st = Style.new().with_num_format(fmt)
+    put_cell(mut ws, row, col, WriteCellKind.DateTime { parts }, .Some(move st))?
+}
+
+/// Write a calendar date/time cell with an explicit style (adds default date format if the style has none).
+pub fn WorksheetWriter.write_datetime_styled(mut ws: WorksheetWriter, row: u32, col: u32, parts: DateTimeParts, style: Style) fails { Error } {
+    let st = style.clone()
+    if st.num_format.is_none() && st.num_format_id.is_none() {
+        let has_time = parts.hour != 0 || parts.minute != 0 || parts.second != 0 || parts.millisecond != 0
+        st.num_format = .Some(if has_time { "yyyy-mm-dd hh:mm:ss" } else { "yyyy-mm-dd" })
+    }
+    put_cell(mut ws, row, col, WriteCellKind.DateTime { parts }, .Some(move st))?
+}
+
+/// Write a raw Excel serial date/time value with an explicit date style.
+pub fn WorksheetWriter.write_serial_date(mut ws: WorksheetWriter, row: u32, col: u32, serial: f64, style: Style) fails { Error } {
+    if !std.f64.is_finite(serial) {
+        fail Error.InvalidNumber { value: "non-finite serial date" }
+    }
+    let st = style.clone()
+    if st.num_format.is_none() && st.num_format_id.is_none() {
+        st.num_format = .Some("yyyy-mm-dd hh:mm:ss")
+    }
+    put_cell(mut ws, row, col, WriteCellKind.SerialDate { serial }, .Some(move st))?
+}
+
+priv fn strip_leading_equals(formula: str) -> str {
+    if formula.starts_with("=") {
+        formula[1..formula.len()].clone()
+    } else {
+        formula.clone()
+    }
+}
+
+/// Write a formula cell (leading `'='` is stripped automatically if present).
+pub fn WorksheetWriter.write_formula(mut ws: WorksheetWriter, row: u32, col: u32, formula: str) fails { Error } {
+    let clean = strip_leading_equals(formula)
+    put_cell(mut ws, row, col, WriteCellKind.Formula { formula: clean, cached: .Empty }, .None)?
+}
+
+/// Write a styled formula cell.
+pub fn WorksheetWriter.write_formula_styled(mut ws: WorksheetWriter, row: u32, col: u32, formula: str, style: Style) fails { Error } {
+    let clean = strip_leading_equals(formula)
+    put_cell(mut ws, row, col, WriteCellKind.Formula { formula: clean, cached: .Empty }, .Some(style.clone()))?
+}
+
+/// Write a formula cell together with a pre-computed cached value (`<v>...</v>`) and optional style.
+pub fn WorksheetWriter.write_formula_with_result(
+    mut ws: WorksheetWriter,
+    row: u32,
+    col: u32,
+    formula: str,
+    cached: CellValue,
+    style: Option<Style>,
+) fails { Error } {
+    if cached is .Float(x) && !std.f64.is_finite(x) {
+        fail Error.InvalidNumber { value: "non-finite cached formula float" }
+    }
+    let clean = strip_leading_equals(formula)
+    put_cell(mut ws, row, col, WriteCellKind.Formula { formula: clean, cached: cached.clone() }, style.clone())?
+}
+
+/// Write an Excel cell error (`#DIV/0!`, `#N/A`, `#VALUE!`, etc.).
+pub fn WorksheetWriter.write_error(mut ws: WorksheetWriter, row: u32, col: u32, err: CellError) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Error { err: err.clone() }, .None)?
+}
+
+/// Write a styled Excel cell error.
+pub fn WorksheetWriter.write_error_styled(mut ws: WorksheetWriter, row: u32, col: u32, err: CellError, style: Style) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Error { err: err.clone() }, .Some(style.clone()))?
+}
+
+/// Write a blank styled cell (useful for applying borders/fill to empty cells or merged areas).
+pub fn WorksheetWriter.write_blank_styled(mut ws: WorksheetWriter, row: u32, col: u32, style: Style) fails { Error } {
+    put_cell(mut ws, row, col, WriteCellKind.Blank, .Some(style.clone()))?
+}
+
+/// Write an external URL hyperlink (`https://...`, `mailto:...`) with optional display label and tooltip.
+pub fn WorksheetWriter.write_url(
+    mut ws: WorksheetWriter,
+    row: u32,
+    col: u32,
+    url: str,
+    display: Option<str>,
+    tooltip: Option<str>,
+    style: Option<Style>,
+) fails { Error } {
+    check_cell_bounds(row, col)?
+    let label = match display {
+        .Some(d) => d.clone(),
+        .None => url.clone(),
+    }
+    let applied_style: Style = match style {
+        .Some(s) => s.clone(),
+        .None => Style.new().with_font_color("0563C1").with_underline(true),
+    }
+    put_cell(mut ws, row, col, WriteCellKind.SharedStr { text: label }, .Some(move applied_style))?
+    ws.hyperlinks.push(Hyperlink {
+        cell: CellCoord { row, col },
+        target: url.clone(),
+        display: display.clone(),
+        tooltip: tooltip.clone(),
+        is_internal: false,
+    })
+}
+
+/// Write an internal worksheet hyperlink (e.g. `"Sheet2!A1"` or `"'Resumo'!B5"`).
+pub fn WorksheetWriter.write_internal_link(
+    mut ws: WorksheetWriter,
+    row: u32,
+    col: u32,
+    location: str,
+    display: str,
+    tooltip: Option<str>,
+    style: Option<Style>,
+) fails { Error } {
+    check_cell_bounds(row, col)?
+    let applied_style: Style = match style {
+        .Some(s) => s.clone(),
+        .None => Style.new().with_font_color("0563C1").with_underline(true),
+    }
+    put_cell(mut ws, row, col, WriteCellKind.SharedStr { text: display.clone() }, .Some(move applied_style))?
+    ws.hyperlinks.push(Hyperlink {
+        cell: CellCoord { row, col },
+        target: location.clone(),
+        display: .Some(display.clone()),
+        tooltip: tooltip.clone(),
+        is_internal: true,
+    })
+}
+
+/// Set the character width of a single 0-based column.
+pub fn WorksheetWriter.set_column_width(mut ws: WorksheetWriter, col: u32, width: f64) fails { Error } {
+    ws.set_column_range_width(col, col, width)?
+}
+
+/// Set the character width of an inclusive 0-based column range `first_col..=last_col`.
+pub fn WorksheetWriter.set_column_range_width(mut ws: WorksheetWriter, first_col: u32, last_col: u32, width: f64) fails { Error } {
+    if first_col >= MAX_COLS || last_col >= MAX_COLS || first_col > last_col {
+        fail Error.InvalidDimension { reason: "invalid column range for set_column_range_width" }
+    }
+    if !std.f64.is_finite(width) || width < 0.0 {
+        fail Error.InvalidDimension { reason: "column width must be finite and non-negative" }
+    }
+    ws.col_widths.push(ColWidth { first_col, last_col, width })
+}
+
+/// Set the height in points of a single 0-based row.
+pub fn WorksheetWriter.set_row_height(mut ws: WorksheetWriter, row: u32, height: f64) fails { Error } {
+    if row >= MAX_ROWS {
+        fail Error.InvalidDimension { reason: "row index exceeds Excel limit" }
+    }
+    if !std.f64.is_finite(height) || height < 0.0 {
+        fail Error.InvalidDimension { reason: "row height must be finite and non-negative" }
+    }
+    ws.row_heights.insert(row, height)
+}
+
+/// Freeze panes above `row` and to the left of `col` (`(1, 0)` freezes the top header row).
+pub fn WorksheetWriter.set_freeze_panes(mut ws: WorksheetWriter, row: u32, col: u32) fails { Error } {
+    check_cell_bounds(row, col)?
+    if row == 0 && col == 0 {
+        ws.freeze_pane = .None
+    } else {
+        ws.freeze_pane = .Some(FreezePane { row, col })
+    }
+}
+
+/// Enable an auto-filter dropdown across the inclusive range `(r1, c1)..=(r2, c2)`.
+pub fn WorksheetWriter.set_autofilter(mut ws: WorksheetWriter, r1: u32, c1: u32, r2: u32, c2: u32) fails { Error } {
+    check_cell_bounds(r1, c1)?
+    check_cell_bounds(r2, c2)?
+    ws.auto_filter = .Some(CellRange.new(r1, c1, r2, c2))
+}
+
+/// Merge the inclusive range `(r1, c1)..=(r2, c2)`.
+pub fn WorksheetWriter.merge_range(mut ws: WorksheetWriter, r1: u32, c1: u32, r2: u32, c2: u32) fails { Error } {
+    check_cell_bounds(r1, c1)?
+    check_cell_bounds(r2, c2)?
+    if r1 == r2 && c1 == c2 {
+        fail Error.InvalidDimension { reason: "merged range must span at least two cells" }
+    }
+    ws.merged_ranges.push(CellRange.new(r1, c1, r2, c2))
+}
+
+/// Merge `(r1, c1)..=(r2, c2)`, write `text` in the top-left cell, and apply `style` across all cells in the range.
+pub fn WorksheetWriter.merge_range_str(
+    mut ws: WorksheetWriter,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    text: str,
+    style: Option<Style>,
+) fails { Error } {
+    ws.merge_range(r1, c1, r2, c2)?
+    let rng = CellRange.new(r1, c1, r2, c2)
+    put_cell(mut ws, rng.start_row, rng.start_col, WriteCellKind.SharedStr { text: text.clone() }, style.clone())?
+    if style is .Some(st) {
+        let r = rng.start_row
+        while r <= rng.end_row {
+            let c = rng.start_col
+            while c <= rng.end_col {
+                if !(r == rng.start_row && c == rng.start_col) {
+                    put_cell(mut ws, r, c, WriteCellKind.Blank, .Some(st.clone()))?
+                }
+                c += 1
+            }
+            r += 1
+        }
+    }
+}
+
+/// Multi-sheet OOXML `.xlsx` workbook writer held entirely in memory (`caps: []`).
+pub struct WorkbookWriter {
+    priv sheets: Vec<WorksheetWriter>
+    priv sheet_names_lower: std.SecureMap<str, u64>
+    priv is_1904: bool
+    priv creator: str
+    priv title: str
+    priv defined_names: Vec<DefinedName>
+}
+
+/// Create an empty `WorkbookWriter` (1900 date system by default).
+pub fn WorkbookWriter.new() -> WorkbookWriter {
+    let key = writer_sip_key()
+    WorkbookWriter {
+        sheets: Vec.new<WorksheetWriter>(),
+        sheet_names_lower: std.SecureMap.with_key<str, u64>(key),
+        is_1904: false,
+        creator: "xlsx-blood",
+        title: "",
+        defined_names: Vec.new<DefinedName>(),
+    }
+}
+
+/// Switch between the 1900 (default) and 1904 Excel date systems.
+pub fn WorkbookWriter.set_date_system_1904(mut wb: WorkbookWriter, is_1904: bool) {
+    wb.is_1904 = is_1904
+}
+
+/// Set the `dc:creator` metadata field in `docProps/core.xml`.
+pub fn WorkbookWriter.set_creator(mut wb: WorkbookWriter, creator: str) {
+    wb.creator = creator.clone()
+}
+
+/// Set the `dc:title` metadata field in `docProps/core.xml`.
+pub fn WorkbookWriter.set_title(mut wb: WorkbookWriter, title: str) {
+    wb.title = title.clone()
+}
+
+/// Add a workbook- or sheet-scoped defined name (`<definedName>`).
+pub fn WorkbookWriter.add_defined_name(mut wb: WorkbookWriter, name: str, formula: str, local_sheet_id: Option<u32>) {
+    wb.defined_names.push(DefinedName {
+        name: name.clone(),
+        formula: strip_leading_equals(formula),
+        local_sheet_id,
+    })
+}
+
+/// Add a new empty worksheet by name and return its 0-based index.
+pub fn WorkbookWriter.add_worksheet(mut wb: WorkbookWriter, name: str) -> u64 fails { Error } {
+    let ws = WorksheetWriter.new(name)?
+    wb.push_worksheet(move ws)?
+}
+
+/// Append a pre-built `WorksheetWriter` to the workbook and return its 0-based index.
+pub fn WorkbookWriter.push_worksheet(mut wb: WorkbookWriter, move sheet: WorksheetWriter) -> u64 fails { Error } {
+    let lower = normalize_opc_path(sheet.name)
+    if wb.sheet_names_lower.contains_str(lower) {
+        fail Error.DuplicateSheetName { name: sheet.name }
+    }
+    let idx = wb.sheets.len()
+    wb.sheet_names_lower.insert(move lower, idx)
+    wb.sheets.push(move sheet)
+    idx
+}
+
+/// Mutate worksheet `index` in place via an inline closure.
+pub fn WorkbookWriter.with_worksheet(
+    mut wb: WorkbookWriter,
+    index: u64,
+    f: (mut WorksheetWriter) -> () fails E,
+) fails { Error, E } {
+    if index >= wb.sheets.len() {
+        fail Error.SheetIndexOutOfBounds { index, count: wb.sheets.len() }
+    }
+    f(mut wb.sheets[index])?
+}
+
+/// Number of worksheets currently added to `wb`.
+pub fn WorkbookWriter.sheet_count(wb: WorkbookWriter) -> u64 {
+    wb.sheets.len()
+}
+
+// ---------------------------------------------------------------------------
+// Shared strings & style deduplication tables
+// ---------------------------------------------------------------------------
+
+priv struct SharedStringTable {
+    priv index: std.SecureMap<str, u64>
+    priv strings: Vec<str>
+    priv total_count: u64
+}
+
+priv fn sst_new() -> SharedStringTable {
+    SharedStringTable {
+        index: std.SecureMap.with_key<str, u64>(writer_sip_key()),
+        strings: Vec.new<str>(),
+        total_count: 0,
+    }
+}
+
+priv fn sst_intern(mut sst: SharedStringTable, text: str) -> u64 {
+    sst.total_count += 1
+    if sst.index.get_cloned_str(text) is .Some(id) {
+        return id
+    }
+    let id = sst.strings.len()
+    sst.strings.push(text.clone())
+    sst.index.insert(text.clone(), id)
+    id
+}
+
+priv struct FontRec {
+    priv bold: bool
+    priv italic: bool
+    priv underline: bool
+    priv strikethrough: bool
+    priv name: str
+    priv size: f64
+    priv color_argb: Option<str>
+}
+
+@derive(Copy)
+priv struct XfRec {
+    priv num_fmt_id: u16
+    priv font_id: u64
+    priv fill_id: u64
+    priv border_id: u64
+    priv alignment: Alignment
+}
+
+priv struct StyleTable {
+    priv custom_fmts: Vec<str>
+    priv fmt_map: std.SecureMap<str, u16>
+    priv fonts: Vec<FontRec>
+    priv font_map: std.SecureMap<str, u64>
+    priv fills: Vec<Option<str>>
+    priv fill_map: std.SecureMap<str, u64>
+    priv borders: Vec<Borders>
+    priv border_map: std.SecureMap<str, u64>
+    priv xfs: Vec<XfRec>
+    priv xf_map: std.SecureMap<str, u64>
+}
+
+priv fn style_table_new() -> StyleTable {
+    let key = writer_sip_key()
+    let fonts: Vec<FontRec> = []
+    fonts.push(FontRec {
+        bold: false,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        name: "Calibri",
+        size: 11.0,
+        color_argb: .None,
+    })
+    let font_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    font_map.insert(font_key(fonts[0]), 0u64)
+
+    // Excel requires fills[0] = none and fills[1] = gray125.
+    let fills: Vec<Option<str>> = []
+    fills.push(.None)
+    fills.push(.None)
+    let fill_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+
+    let borders: Vec<Borders> = []
+    borders.push(Borders {})
+    let border_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    border_map.insert(borders_key(borders[0]), 0u64)
+
+    let xfs: Vec<XfRec> = []
+    xfs.push(XfRec {
+        num_fmt_id: 0,
+        font_id: 0,
+        fill_id: 0,
+        border_id: 0,
+        alignment: Alignment {},
+    })
+    let xf_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(key)
+    xf_map.insert(xf_key(xfs[0]), 0u64)
+
+    StyleTable {
+        custom_fmts: Vec.new<str>(),
+        fmt_map: std.SecureMap.with_key<str, u16>(key),
+        fonts,
+        font_map,
+        fills,
+        fill_map,
+        borders,
+        border_map,
+        xfs,
+        xf_map,
+    }
+}
+
+priv fn font_key(f: FontRec) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_byte(if f.bold { '1' } else { '0' })
+    out.push_byte(if f.italic { '1' } else { '0' })
+    out.push_byte(if f.underline { '1' } else { '0' })
+    out.push_byte(if f.strikethrough { '1' } else { '0' })
+    out.push_byte('|')
+    write_f64_str(mut out, f.size)
+    out.push_byte('|')
+    out.push_str(f.name)
+    out.push_byte('|')
+    if f.color_argb is .Some(c) {
+        out.push_str(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_border_side_key(mut out: std.bytes.Bytes, side: BorderSide) {
+    out.push_str(side.style.to_xml_str())
+    out.push_byte(':')
+    if side.color is .Some(c) {
+        out.push_str(c)
+    }
+    out.push_byte('|')
+}
+
+priv fn borders_key(b: Borders) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    push_border_side_key(mut out, b.left)
+    push_border_side_key(mut out, b.right)
+    push_border_side_key(mut out, b.top)
+    push_border_side_key(mut out, b.bottom)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn xf_key(x: XfRec) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_u64(x.num_fmt_id.to_u64())
+    out.push_byte('|')
+    out.push_u64(x.font_id)
+    out.push_byte('|')
+    out.push_u64(x.fill_id)
+    out.push_byte('|')
+    out.push_u64(x.border_id)
+    out.push_byte('|')
+    out.push_str(x.alignment.horizontal.to_xml_str())
+    out.push_byte('|')
+    out.push_str(x.alignment.vertical.to_xml_str())
+    out.push_byte('|')
+    out.push_byte(if x.alignment.wrap_text { '1' } else { '0' })
+    out.push_byte('|')
+    out.push_u64(x.alignment.text_rotation.to_u64())
+    out.push_byte('|')
+    out.push_u64(x.alignment.indent.to_u64())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn normalize_border_side(side: BorderSide) -> BorderSide fails { Error } {
+    let norm_color: Option<str> = match side.color {
+        .Some(c) => .Some(normalize_argb(c)?),
+        .None => .None,
+    }
+    BorderSide { style: side.style, color: norm_color }
+}
+
+priv fn style_table_intern(mut st: StyleTable, style: Style) -> u64 fails { Error } {
+    let num_fmt_id: u16 = match style.num_format_id {
+        .Some(id) => id,
+        .None => match style.num_format {
+            .None => 0u16,
+            .Some(code) => {
+                if code == "General" || code.is_empty() {
+                    0u16
+                } else if st.fmt_map.get_cloned_str(code) is .Some(existing) {
+                    existing
+                } else {
+                    let next_id: u16 = (164u64 + st.custom_fmts.len()).to_u16()
+                    st.custom_fmts.push(code.clone())
+                    st.fmt_map.insert(code.clone(), next_id)
+                    next_id
+                }
+            },
+        },
+    }
+
+    let font_color: Option<str> = match style.font_color {
+        .Some(c) => .Some(normalize_argb(c)?),
+        .None => .None,
+    }
+    let frec = FontRec {
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        strikethrough: style.strikethrough,
+        name: style.font_name.clone(),
+        size: style.font_size,
+        color_argb: font_color,
+    }
+    let fkey = font_key(frec)
+    let font_id: u64 = match st.font_map.get_cloned_str(fkey) {
+        .Some(id) => id,
+        .None => {
+            let id = st.fonts.len()
+            st.fonts.push(move frec)
+            st.font_map.insert(move fkey, id)
+            id
+        },
+    }
+
+    let fill_id: u64 = match style.fill_color {
+        .None => 0u64,
+        .Some(c) => {
+            let argb = normalize_argb(c)?
+            match st.fill_map.get_cloned_str(argb) {
+                .Some(id) => id,
+                .None => {
+                    let id = st.fills.len()
+                    st.fills.push(.Some(argb.clone()))
+                    st.fill_map.insert(move argb, id)
+                    id
+                },
+            }
+        },
+    }
+
+    let norm_borders = Borders {
+        left: normalize_border_side(style.borders.left)?,
+        right: normalize_border_side(style.borders.right)?,
+        top: normalize_border_side(style.borders.top)?,
+        bottom: normalize_border_side(style.borders.bottom)?,
+    }
+    let bkey = borders_key(norm_borders)
+    let border_id: u64 = match st.border_map.get_cloned_str(bkey) {
+        .Some(id) => id,
+        .None => {
+            let id = st.borders.len()
+            st.borders.push(move norm_borders)
+            st.border_map.insert(move bkey, id)
+            id
+        },
+    }
+
+    let xf = XfRec {
+        num_fmt_id,
+        font_id,
+        fill_id,
+        border_id,
+        alignment: style.alignment,
+    }
+    let xkey = xf_key(xf)
+    match st.xf_map.get_cloned_str(xkey) {
+        .Some(id) => id,
+        .None => {
+            let id = st.xfs.len()
+            st.xfs.push(move xf)
+            st.xf_map.insert(move xkey, id)
+            id
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML serializers for all OPC parts
+// ---------------------------------------------------------------------------
+
+priv fn build_content_types_xml(sheet_count: u64, has_sst: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    write_xml_decl(mut out)
+    out.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    out.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    out.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    out.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+    for i in 0..sheet_count {
+        out.push_str("<Override PartName=\"/xl/worksheets/sheet")
+        out.push_u64(i + 1)
+        out.push_str(".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+    }
+    out.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")
+    if has_sst {
+        out.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>")
+    }
+    out.push_str("<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>")
+    out.push_str("<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>")
+    out.push_str("</Types>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_root_rels_xml() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    write_xml_decl(mut out)
+    out.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    out.push_str("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>")
+    out.push_str("<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>")
+    out.push_str("<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/>")
+    out.push_str("</Relationships>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_core_props_xml(creator: str, title: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    write_xml_decl(mut out)
+    out.push_str("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">")
+    if !title.is_empty() {
+        out.push_str("<dc:title>")
+        write_ooxml_text(mut out, title)
+        out.push_str("</dc:title>")
+    }
+    if !creator.is_empty() {
+        out.push_str("<dc:creator>")
+        write_ooxml_text(mut out, creator)
+        out.push_str("</dc:creator>")
+    }
+    out.push_str("</cp:coreProperties>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_app_props_xml(sheets: [WorksheetWriter]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    write_xml_decl(mut out)
+    out.push_str("<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">")
+    out.push_str("<Application>xlsx-blood</Application>")
+    out.push_str("<HeadingPairs><vt:vector size=\"2\" baseType=\"variant\"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>")
+    out.push_u64(sheets.len())
+    out.push_str("</vt:i4></vt:variant></vt:vector></HeadingPairs>")
+    out.push_str("<TitlesOfParts><vt:vector size=\"")
+    out.push_u64(sheets.len())
+    out.push_str("\" baseType=\"lpstr\">")
+    for i in 0..sheets.len() {
+        out.push_str("<vt:lpstr>")
+        write_ooxml_text(mut out, sheets[i].name)
+        out.push_str("</vt:lpstr>")
+    }
+    out.push_str("</vt:vector></TitlesOfParts>")
+    out.push_str("</Properties>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_workbook_xml(wb: WorkbookWriter) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    write_xml_decl(mut out)
+    out.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+    out.push_str("<fileVersion appName=\"xl\" lastEdited=\"4\" lowestEdited=\"4\" rupBuild=\"4505\"/>")
+    if wb.is_1904 {
+        out.push_str("<workbookPr date1904=\"1\" defaultThemeVersion=\"124226\"/>")
+    } else {
+        out.push_str("<workbookPr defaultThemeVersion=\"124226\"/>")
+    }
+    out.push_str("<bookViews><workbookView xWindow=\"240\" yWindow=\"15\" windowWidth=\"16095\" windowHeight=\"9660\"/></bookViews>")
+    out.push_str("<sheets>")
+    for i in 0..wb.sheets.len() {
+        let sh = wb.sheets[i]
+        out.push_str("<sheet")
+        write_attr(mut out, "name", sh.name)
+        write_attr_u64(mut out, "sheetId", i + 1)
+        match sh.visibility {
+            .Visible => (),
+            .Hidden => write_attr(mut out, "state", "hidden"),
+            .VeryHidden => write_attr(mut out, "state", "veryHidden"),
+        }
+        out.push_str(" r:id=\"rId")
+        out.push_u64(i + 1)
+        out.push_str("\"/>")
+    }
+    out.push_str("</sheets>")
+    if !wb.defined_names.is_empty() {
+        out.push_str("<definedNames>")
+        for i in 0..wb.defined_names.len() {
+            let dn = wb.defined_names[i]
+            out.push_str("<definedName")
+            write_attr(mut out, "name", dn.name)
+            if dn.local_sheet_id is .Some(ls) {
+                write_attr_u64(mut out, "localSheetId", ls.to_u64())
+            }
+            out.push_byte('>')
+            write_ooxml_text(mut out, dn.formula)
+            out.push_str("</definedName>")
+        }
+        out.push_str("</definedNames>")
+    }
+    out.push_str("<calcPr calcId=\"124519\"/>")
+    out.push_str("</workbook>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_workbook_rels_xml(sheet_count: u64, has_sst: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    write_xml_decl(mut out)
+    out.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    let next_rid: u64 = 1
+    for i in 0..sheet_count {
+        out.push_str("<Relationship Id=\"rId")
+        out.push_u64(next_rid)
+        out.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet")
+        out.push_u64(i + 1)
+        out.push_str(".xml\"/>")
+        next_rid += 1
+    }
+    out.push_str("<Relationship Id=\"rId")
+    out.push_u64(next_rid)
+    out.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>")
+    next_rid += 1
+    if has_sst {
+        out.push_str("<Relationship Id=\"rId")
+        out.push_u64(next_rid)
+        out.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>")
+    }
+    out.push_str("</Relationships>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_shared_strings_xml(sst: SharedStringTable) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(sst.strings.len() * 24 + 128)
+    write_xml_decl(mut out)
+    out.push_str("<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"")
+    write_attr_u64(mut out, "count", sst.total_count)
+    write_attr_u64(mut out, "uniqueCount", sst.strings.len())
+    out.push_byte('>')
+    for i in 0..sst.strings.len() {
+        let s = sst.strings[i]
+        if needs_space_preserve(s) {
+            out.push_str("<si><t xml:space=\"preserve\">")
+        } else {
+            out.push_str("<si><t>")
+        }
+        write_ooxml_text(mut out, s)
+        out.push_str("</t></si>")
+    }
+    out.push_str("</sst>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_border_side_xml(mut out: std.bytes.Bytes, tag: str, side: BorderSide) {
+    if side.style is .None {
+        out.push_byte('<')
+        out.push_str(tag)
+        out.push_str("/>")
+        return
+    }
+    out.push_byte('<')
+    out.push_str(tag)
+    write_attr(mut out, "style", side.style.to_xml_str())
+    out.push_byte('>')
+    match side.color {
+        .Some(argb) => {
+            out.push_str("<color")
+            write_attr(mut out, "rgb", argb)
+            out.push_str("/>")
+        },
+        .None => out.push_str("<color auto=\"1\"/>"),
+    }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+}
+
+priv fn build_styles_xml(st: StyleTable) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    write_xml_decl(mut out)
+    out.push_str("<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+
+    if !st.custom_fmts.is_empty() {
+        out.push_str("<numFmts")
+        write_attr_u64(mut out, "count", st.custom_fmts.len())
+        out.push_byte('>')
+        for i in 0..st.custom_fmts.len() {
+            out.push_str("<numFmt")
+            write_attr_u64(mut out, "numFmtId", 164u64 + i)
+            write_attr(mut out, "formatCode", st.custom_fmts[i])
+            out.push_str("/>")
+        }
+        out.push_str("</numFmts>")
+    }
+
+    out.push_str("<fonts")
+    write_attr_u64(mut out, "count", st.fonts.len())
+    out.push_byte('>')
+    for i in 0..st.fonts.len() {
+        let f = st.fonts[i]
+        out.push_str("<font>")
+        if f.bold { out.push_str("<b/>") }
+        if f.italic { out.push_str("<i/>") }
+        if f.strikethrough { out.push_str("<strike/>") }
+        if f.underline { out.push_str("<u/>") }
+        out.push_str("<sz val=\"")
+        write_f64_str(mut out, f.size)
+        out.push_str("\"/>")
+        match f.color_argb {
+            .Some(argb) => {
+                out.push_str("<color")
+                write_attr(mut out, "rgb", argb)
+                out.push_str("/>")
+            },
+            .None => out.push_str("<color theme=\"1\"/>"),
+        }
+        out.push_str("<name")
+        write_attr(mut out, "val", f.name)
+        out.push_str("/>")
+        out.push_str("<family val=\"2\"/>")
+        out.push_str("</font>")
+    }
+    out.push_str("</fonts>")
+
+    out.push_str("<fills")
+    write_attr_u64(mut out, "count", st.fills.len())
+    out.push_byte('>')
+    out.push_str("<fill><patternFill patternType=\"none\"/></fill>")
+    out.push_str("<fill><patternFill patternType=\"gray125\"/></fill>")
+    for i in 2..st.fills.len() {
+        if st.fills[i] is .Some(argb) {
+            out.push_str("<fill><patternFill patternType=\"solid\"><fgColor")
+            write_attr(mut out, "rgb", argb)
+            out.push_str("/><bgColor indexed=\"64\"/></patternFill></fill>")
+        }
+    }
+    out.push_str("</fills>")
+
+    out.push_str("<borders")
+    write_attr_u64(mut out, "count", st.borders.len())
+    out.push_byte('>')
+    for i in 0..st.borders.len() {
+        let b = st.borders[i]
+        out.push_str("<border>")
+        write_border_side_xml(mut out, "left", b.left)
+        write_border_side_xml(mut out, "right", b.right)
+        write_border_side_xml(mut out, "top", b.top)
+        write_border_side_xml(mut out, "bottom", b.bottom)
+        out.push_str("<diagonal/>")
+        out.push_str("</border>")
+    }
+    out.push_str("</borders>")
+
+    out.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>")
+
+    out.push_str("<cellXfs")
+    write_attr_u64(mut out, "count", st.xfs.len())
+    out.push_byte('>')
+    for i in 0..st.xfs.len() {
+        let xf = st.xfs[i]
+        out.push_str("<xf")
+        write_attr_u64(mut out, "numFmtId", xf.num_fmt_id.to_u64())
+        write_attr_u64(mut out, "fontId", xf.font_id)
+        write_attr_u64(mut out, "fillId", xf.fill_id)
+        write_attr_u64(mut out, "borderId", xf.border_id)
+        out.push_str(" xfId=\"0\"")
+        if xf.num_fmt_id > 0 { out.push_str(" applyNumberFormat=\"1\"") }
+        if xf.font_id > 0 { out.push_str(" applyFont=\"1\"") }
+        if xf.fill_id > 0 { out.push_str(" applyFill=\"1\"") }
+        if xf.border_id > 0 { out.push_str(" applyBorder=\"1\"") }
+        if !xf.alignment.is_default() {
+            out.push_str(" applyAlignment=\"1\"><alignment")
+            let h = xf.alignment.horizontal.to_xml_str()
+            if !h.is_empty() { write_attr(mut out, "horizontal", h) }
+            let v = xf.alignment.vertical.to_xml_str()
+            if !v.is_empty() { write_attr(mut out, "vertical", v) }
+            if xf.alignment.wrap_text { out.push_str(" wrapText=\"1\"") }
+            if xf.alignment.text_rotation != 0 {
+                write_attr_u64(mut out, "textRotation", xf.alignment.text_rotation.to_u64())
+            }
+            if xf.alignment.indent != 0 {
+                write_attr_u64(mut out, "indent", xf.alignment.indent.to_u64())
+            }
+            out.push_str("/></xf>")
+        } else {
+            out.push_str("/>")
+        }
+    }
+    out.push_str("</cellXfs>")
+
+    out.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>")
+    out.push_str("<dxfs count=\"0\"/>")
+    out.push_str("<tableStyles count=\"0\" defaultTableStyle=\"TableStyleMedium9\" defaultPivotStyle=\"PivotStyleLight16\"/>")
+    out.push_str("</styleSheet>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Write a finite float value ensuring it always contains a decimal point or exponent
+/// so reading back distinguishes `Float(42.0)` from `Int(42)`.
+priv fn write_float_cell_v(mut out: std.bytes.Bytes, x: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    let bs: [u8] = s
+    let has_dot_or_exp = for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    out.push_str(s)
+    if !has_dot_or_exp {
+        out.push_str(".0")
+    }
+}
+
+priv struct PreparedCell {
+    priv row: u32
+    priv col: u32
+    priv style_id: u64
+    priv kind: PreparedCellKind
+}
+
+priv enum PreparedCellKind {
+    Blank
+    SharedStr { idx: u64 }
+    InlineStr { text: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Bool { value: bool }
+    SerialDate { serial: f64 }
+    Formula { formula: str, cached: CellValue }
+    Error { err: CellError }
+}
+
+priv fn build_worksheet_xml(
+    ws: WorksheetWriter,
+    sheet_idx: u64,
+    is_1904: bool,
+    mut sst: SharedStringTable,
+    mut styles: StyleTable,
+) -> (Vec<u8>, Option<Vec<u8>>) fails { Error } {
+    // Prepare cells (interning strings/styles and validating dates) and sort in row-major order.
+    let prepared: Vec<PreparedCell> = Vec.with_capacity<PreparedCell>(ws.cells.len())
+    let has_bounds = false
+    let min_r: u32 = 0
+    let min_c: u32 = 0
+    let max_r: u32 = 0
+    let max_c: u32 = 0
+
+    for i in 0..ws.cells.len() {
+        let c = ws.cells[i]
+        let style_id: u64 = match c.style {
+            .Some(st) => style_table_intern(mut styles, st)?,
+            .None => 0u64,
+        }
+        let pkind: PreparedCellKind = match c.kind {
+            .Blank => .Blank,
+            .SharedStr { text } => .SharedStr { idx: sst_intern(mut sst, text) },
+            .InlineStr { text } => .InlineStr { text: text.clone() },
+            .Int { value } => .Int { value },
+            .Float { value } => .Float { value },
+            .Bool { value } => .Bool { value },
+            .DateTime { parts } => .SerialDate { serial: datetime_to_serial(parts, is_1904)? },
+            .SerialDate { serial } => .SerialDate { serial },
+            .Formula { formula, cached } => .Formula { formula: formula.clone(), cached: cached.clone() },
+            .Error { err } => .Error { err: err.clone() },
+        }
+        if !has_bounds {
+            min_r = c.row
+            max_r = c.row
+            min_c = c.col
+            max_c = c.col
+            has_bounds = true
+        } else {
+            if c.row < min_r { min_r = c.row }
+            if c.row > max_r { max_r = c.row }
+            if c.col < min_c { min_c = c.col }
+            if c.col > max_c { max_c = c.col }
+        }
+        prepared.push(PreparedCell { row: c.row, col: c.col, style_id, kind: move pkind })
+    }
+
+    prepared.sort_by { (a: PreparedCell, b: PreparedCell) -> Ordering =>
+        if a.row < b.row {
+            Ordering.Less
+        } else if a.row > b.row {
+            Ordering.Greater
+        } else if a.col < b.col {
+            Ordering.Less
+        } else if a.col > b.col {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(prepared.len() * 48 + 512)
+    write_xml_decl(mut out)
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">")
+
+    if has_bounds {
+        out.push_str("<dimension ref=\"")
+        if min_r == max_r && min_c == max_c {
+            push_cell_ref(mut out, min_r, min_c)
+        } else {
+            push_cell_ref(mut out, min_r, min_c)
+            out.push_byte(':')
+            push_cell_ref(mut out, max_r, max_c)
+        }
+        out.push_str("\"/>")
+    } else {
+        out.push_str("<dimension ref=\"A1\"/>")
+    }
+
+    // <sheetViews> (including freeze panes).
+    out.push_str("<sheetViews><sheetView")
+    if sheet_idx == 0 {
+        out.push_str(" tabSelected=\"1\"")
+    }
+    out.push_str(" workbookViewId=\"0\"")
+    match ws.freeze_pane {
+        .None => out.push_str("/>"),
+        .Some(fp) => {
+            out.push_byte('>')
+            let active_pane = if fp.row > 0 && fp.col > 0 {
+                "bottomRight"
+            } else if fp.col > 0 {
+                "topRight"
+            } else {
+                "bottomLeft"
+            }
+            out.push_str("<pane")
+            if fp.col > 0 { write_attr_u64(mut out, "xSplit", fp.col.to_u64()) }
+            if fp.row > 0 { write_attr_u64(mut out, "ySplit", fp.row.to_u64()) }
+            let tl = format_cell_ref(fp.row, fp.col)
+            write_attr(mut out, "topLeftCell", tl)
+            write_attr(mut out, "activePane", active_pane)
+            out.push_str(" state=\"frozen\"/>")
+            out.push_str("<selection")
+            write_attr(mut out, "pane", active_pane)
+            write_attr(mut out, "activeCell", tl)
+            write_attr(mut out, "sqref", tl)
+            out.push_str("/>")
+            out.push_str("</sheetView>")
+        },
+    }
+    out.push_str("</sheetViews>")
+
+    out.push_str("<sheetFormatPr defaultRowHeight=\"15\"/>")
+
+    // <cols>
+    if !ws.col_widths.is_empty() {
+        let sorted_cols = ws.col_widths.clone()
+        sorted_cols.sort_by { (a: ColWidth, b: ColWidth) -> Ordering =>
+            if a.first_col < b.first_col { Ordering.Less }
+            else if a.first_col > b.first_col { Ordering.Greater }
+            else if a.last_col < b.last_col { Ordering.Less }
+            else if a.last_col > b.last_col { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        out.push_str("<cols>")
+        for i in 0..sorted_cols.len() {
+            let cw = sorted_cols[i]
+            out.push_str("<col")
+            write_attr_u64(mut out, "min", (cw.first_col + 1).to_u64())
+            write_attr_u64(mut out, "max", (cw.last_col + 1).to_u64())
+            out.push_str(" width=\"")
+            write_f64_str(mut out, cw.width)
+            out.push_str("\" customWidth=\"1\"/>")
+        }
+        out.push_str("</cols>")
+    }
+
+    // <sheetData>
+    if prepared.is_empty() {
+        out.push_str("<sheetData/>")
+    } else {
+        out.push_str("<sheetData>")
+        let in_row = false
+        let current_row: u32 = 0
+        for i in 0..prepared.len() {
+            let pc = prepared[i]
+            if !in_row || pc.row != current_row {
+                if in_row {
+                    out.push_str("</row>")
+                }
+                current_row = pc.row
+                in_row = true
+                out.push_str("<row")
+                write_attr_u64(mut out, "r", (current_row + 1).to_u64())
+                if ws.row_heights.get_cloned(current_row) is .Some(ht) {
+                    out.push_str(" ht=\"")
+                    write_f64_str(mut out, ht)
+                    out.push_str("\" customHeight=\"1\"")
+                }
+                out.push_byte('>')
+            }
+            write_prepared_cell_xml(mut out, pc)
+        }
+        if in_row {
+            out.push_str("</row>")
+        }
+        out.push_str("</sheetData>")
+    }
+
+    // <autoFilter>
+    if ws.auto_filter is .Some(af) {
+        out.push_str("<autoFilter")
+        write_attr(mut out, "ref", format_range_ref(af))
+        out.push_str("/>")
+    }
+
+    // <mergeCells>
+    if !ws.merged_ranges.is_empty() {
+        out.push_str("<mergeCells")
+        write_attr_u64(mut out, "count", ws.merged_ranges.len())
+        out.push_byte('>')
+        for i in 0..ws.merged_ranges.len() {
+            out.push_str("<mergeCell")
+            write_attr(mut out, "ref", format_range_ref(ws.merged_ranges[i]))
+            out.push_str("/>")
+        }
+        out.push_str("</mergeCells>")
+    }
+
+    // <hyperlinks> + optional worksheet relationships XML for external targets.
+    let ext_rels: Vec<(u64, str)> = []
+    if !ws.hyperlinks.is_empty() {
+        out.push_str("<hyperlinks>")
+        let next_rid: u64 = 1
+        for i in 0..ws.hyperlinks.len() {
+            let hl = ws.hyperlinks[i]
+            out.push_str("<hyperlink")
+            write_attr(mut out, "ref", format_cell_ref(hl.cell.row, hl.cell.col))
+            if hl.is_internal {
+                write_attr(mut out, "location", hl.target)
+            } else {
+                out.push_str(" r:id=\"rId")
+                out.push_u64(next_rid)
+                out.push_byte('"')
+                ext_rels.push((next_rid, hl.target.clone()))
+                next_rid += 1
+            }
+            if hl.display is .Some(disp) {
+                write_attr(mut out, "display", disp)
+            }
+            if hl.tooltip is .Some(tip) {
+                write_attr(mut out, "tooltip", tip)
+            }
+            out.push_str("/>")
+        }
+        out.push_str("</hyperlinks>")
+    }
+
+    out.push_str("<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>")
+    out.push_str("</worksheet>")
+
+    let rels_xml: Option<Vec<u8>> = if ext_rels.is_empty() {
+        .None
+    } else {
+        let ro = std.bytes.Bytes.with_capacity(ext_rels.len() * 128 + 128)
+        write_xml_decl(mut ro)
+        ro.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+        for i in 0..ext_rels.len() {
+            let (rid, target) = ext_rels[i]
+            ro.push_str("<Relationship Id=\"rId")
+            ro.push_u64(rid)
+            ro.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\"")
+            write_attr(mut ro, "Target", target)
+            ro.push_str(" TargetMode=\"External\"/>")
+        }
+        ro.push_str("</Relationships>")
+        .Some(std.bytes.Bytes.into_vec(move ro))
+    }
+
+    (std.bytes.Bytes.into_vec(move out), rels_xml)
+}
+
+priv fn write_prepared_cell_xml(mut out: std.bytes.Bytes, pc: PreparedCell) {
+    out.push_str("<c r=\"")
+    push_cell_ref(mut out, pc.row, pc.col)
+    out.push_byte('"')
+    if pc.style_id > 0 {
+        write_attr_u64(mut out, "s", pc.style_id)
+    }
+    match pc.kind {
+        .Blank => out.push_str("/>"),
+        .SharedStr { idx } => {
+            out.push_str(" t=\"s\"><v>")
+            out.push_u64(idx)
+            out.push_str("</v></c>")
+        },
+        .InlineStr { text } => {
+            if needs_space_preserve(text) {
+                out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+            } else {
+                out.push_str(" t=\"inlineStr\"><is><t>")
+            }
+            write_ooxml_text(mut out, text)
+            out.push_str("</t></is></c>")
+        },
+        .Int { value } => {
+            out.push_str("><v>")
+            out.push_i64(value)
+            out.push_str("</v></c>")
+        },
+        .Float { value } => {
+            out.push_str("><v>")
+            write_float_cell_v(mut out, value)
+            out.push_str("</v></c>")
+        },
+        .Bool { value } => {
+            out.push_str(" t=\"b\"><v>")
+            out.push_byte(if value { '1' } else { '0' })
+            out.push_str("</v></c>")
+        },
+        .SerialDate { serial } => {
+            out.push_str("><v>")
+            write_f64_str(mut out, serial)
+            out.push_str("</v></c>")
+        },
+        .Error { err } => {
+            out.push_str(" t=\"e\"><v>")
+            write_ooxml_text(mut out, err.to_str())
+            out.push_str("</v></c>")
+        },
+        .Formula { formula, cached } => {
+            match cached {
+                .Empty => {
+                    out.push_str("><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f></c>")
+                },
+                .Int(n) => {
+                    out.push_str("><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f><v>")
+                    out.push_i64(n)
+                    out.push_str("</v></c>")
+                },
+                .Float(x) => {
+                    out.push_str("><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f><v>")
+                    write_float_cell_v(mut out, x)
+                    out.push_str("</v></c>")
+                },
+                .DateTime(serial) => {
+                    out.push_str("><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f><v>")
+                    write_f64_str(mut out, serial)
+                    out.push_str("</v></c>")
+                },
+                .Bool(b) => {
+                    out.push_str(" t=\"b\"><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f><v>")
+                    out.push_byte(if b { '1' } else { '0' })
+                    out.push_str("</v></c>")
+                },
+                .Str(s) => {
+                    out.push_str(" t=\"str\"><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f><v>")
+                    write_ooxml_text(mut out, s)
+                    out.push_str("</v></c>")
+                },
+                .Error(e) => {
+                    out.push_str(" t=\"e\"><f>")
+                    write_ooxml_text(mut out, formula)
+                    out.push_str("</f><v>")
+                    write_ooxml_text(mut out, e.to_str())
+                    out.push_str("</v></c>")
+                },
+            }
+        },
+    }
+}
+
+priv fn put_zip_part(mut archive: zip.Archive, path: str, data: [u8]) fails { Error } {
+    try {
+        archive.put(path, data, zip.Method.Deflated)?
+    } catch {
+        err => fail Error.Zip { err },
+    }
+}
+
+/// Serialize the complete workbook into a deterministic, valid OOXML `.xlsx` ZIP byte buffer.
+pub fn WorkbookWriter.to_bytes(wb: WorkbookWriter) -> Vec<u8> fails { Error } {
+    if wb.sheets.is_empty() {
+        fail Error.EmptyWorkbook
+    }
+    let sst = sst_new()
+    let styles = style_table_new()
+    let sheet_xmls: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(wb.sheets.len())
+    let sheet_rels_xmls: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(wb.sheets.len())
+
+    for i in 0..wb.sheets.len() {
+        let (sxml, rxml) = build_worksheet_xml(wb.sheets[i], i, wb.is_1904, mut sst, mut styles)?
+        sheet_xmls.push(move sxml)
+        sheet_rels_xmls.push(move rxml)
+    }
+
+    let has_sst = sst.total_count > 0
+    let archive = zip.Archive.new()
+
+    let ct_xml = build_content_types_xml(wb.sheets.len(), has_sst)
+    put_zip_part(mut archive, "[Content_Types].xml", ct_xml.view_of())?
+
+    let root_rels = build_root_rels_xml()
+    put_zip_part(mut archive, "_rels/.rels", root_rels.view_of())?
+
+    let core_xml = build_core_props_xml(wb.creator, wb.title)
+    put_zip_part(mut archive, "docProps/core.xml", core_xml.view_of())?
+
+    let app_xml = build_app_props_xml(wb.sheets.view_of())
+    put_zip_part(mut archive, "docProps/app.xml", app_xml.view_of())?
+
+    let wb_xml = build_workbook_xml(wb)
+    put_zip_part(mut archive, "xl/workbook.xml", wb_xml.view_of())?
+
+    let wb_rels = build_workbook_rels_xml(wb.sheets.len(), has_sst)
+    put_zip_part(mut archive, "xl/_rels/workbook.xml.rels", wb_rels.view_of())?
+
+    let styles_xml = build_styles_xml(styles)
+    put_zip_part(mut archive, "xl/styles.xml", styles_xml.view_of())?
+
+    if has_sst {
+        let sst_xml = build_shared_strings_xml(sst)
+        put_zip_part(mut archive, "xl/sharedStrings.xml", sst_xml.view_of())?
+    }
+
+    for i in 0..sheet_xmls.len() {
+        let spath: str = "xl/worksheets/sheet"
+        std.text.push_u64(mut spath, i + 1)
+        spath.push(".xml")
+        put_zip_part(mut archive, spath, sheet_xmls[i].view_of())?
+
+        if sheet_rels_xmls[i] is .Some(rxml) {
+            let rpath: str = "xl/worksheets/_rels/sheet"
+            std.text.push_u64(mut rpath, i + 1)
+            rpath.push(".xml.rels")
+            put_zip_part(mut archive, rpath, rxml.view_of())?
+        }
+    }
+
+    zip.Archive.to_bytes(archive)
+}

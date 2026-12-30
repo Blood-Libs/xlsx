@@ -1,0 +1,374 @@
+/// Excel serial date/time conversion supporting both the 1900 (with the Lotus 1-2-3 / Excel
+/// 1900-02-29 leap year bug) and 1904 date systems.
+namespace xlsx
+
+priv const DAY_SECONDS_F64: f64 = 86400.0
+priv const DAY_SECONDS_U64: u64 = 86400
+priv const HOUR_SECONDS_U64: u64 = 3600
+priv const MINUTE_SECONDS_U64: u64 = 60
+priv const YEAR_DAYS: u64 = 365
+priv const YEAR_DAYS_4: u64 = 1461
+priv const YEAR_DAYS_100: u64 = 36525
+priv const YEAR_DAYS_400: u64 = 146097
+
+priv const MAX_SERIAL_DAYS_1900: u64 = 2_958_465
+priv const MAX_SERIAL_DAYS_1904: u64 = 2_957_003
+
+/// Calendar date and wall-clock time components decoded from or encoded into an Excel serial date.
+@derive(Copy, Eq, Show)
+pub struct DateTimeParts {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub hour: u8 = 0
+    pub minute: u8 = 0
+    pub second: u8 = 0
+    pub millisecond: u16 = 0
+}
+
+/// Construct a date-only `DateTimeParts` (midnight).
+pub fn DateTimeParts.ymd(year: u16, month: u8, day: u8) -> DateTimeParts {
+    DateTimeParts { year, month, day }
+}
+
+/// Construct a full date + time `DateTimeParts`.
+pub fn DateTimeParts.ymd_hms(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTimeParts {
+    DateTimeParts { year, month, day, hour, minute, second, millisecond: 0 }
+}
+
+/// Construct a full date + time + millisecond `DateTimeParts`.
+pub fn DateTimeParts.ymd_hms_milli(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    millisecond: u16,
+) -> DateTimeParts {
+    DateTimeParts { year, month, day, hour, minute, second, millisecond }
+}
+
+/// Format `parts` as ISO-8601 (`"YYYY-MM-DD"`, `"YYYY-MM-DDTHH:MM:SS"`, or `"YYYY-MM-DDTHH:MM:SS.mmm"`).
+pub fn DateTimeParts.to_iso_string(p: DateTimeParts) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_padded_u64(mut out, p.year.to_u64(), 4)
+    out.push_byte('-')
+    push_padded_u64(mut out, p.month.to_u64(), 2)
+    out.push_byte('-')
+    push_padded_u64(mut out, p.day.to_u64(), 2)
+    if p.hour != 0 || p.minute != 0 || p.second != 0 || p.millisecond != 0 {
+        out.push_byte('T')
+        push_padded_u64(mut out, p.hour.to_u64(), 2)
+        out.push_byte(':')
+        push_padded_u64(mut out, p.minute.to_u64(), 2)
+        out.push_byte(':')
+        push_padded_u64(mut out, p.second.to_u64(), 2)
+        if p.millisecond != 0 {
+            out.push_byte('.')
+            push_padded_u64(mut out, p.millisecond.to_u64(), 3)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(8)
+    tmp.push_u64(v)
+    let len = tmp.len()
+    let i: u64 = len
+    while i < width {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+/// Whether `year` is a Gregorian leap year.
+pub fn is_leap_year(year: u16) -> bool {
+    let y = year.to_u64()
+    (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+}
+
+priv fn is_leap_year_u64(year: u64) -> bool {
+    (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0))
+}
+
+/// Convert an Excel serial date/time to calendar components (`year, month, day, hour, minute, second, millisecond`).
+/// Supports both the default 1900 date system (preserving Excel's 1900-02-29 at serial 60.0)
+/// and the 1904 date system. Values below 0 clamp to the epoch; values above 9999-12-31 clamp to 9999-12-31.
+pub fn serial_to_datetime(serial: f64, is_1904: bool) -> DateTimeParts {
+    let serial_clamped = if std.f64.is_nan(serial) || serial < 0.0 { 0.0 } else { serial }
+    let months: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+    let floor_val = std.f64.floor(serial_clamped)
+    let max_days = if is_1904 { MAX_SERIAL_DAYS_1904 } else { MAX_SERIAL_DAYS_1900 }
+    let raw_days: u64 = if floor_val >= max_days.to_f64() { max_days } else { floor_val.to_u64() }
+
+    // Time part first so millisecond rounding rollover to midnight advances the day cleanly.
+    let time = serial_clamped - floor_val
+    let total_secs_f = time * DAY_SECONDS_F64
+    let day_as_seconds_u64 = std.f64.trunc(total_secs_f).to_u64()
+    let subsec = total_secs_f - std.f64.trunc(total_secs_f)
+    let milli = std.f64.round(subsec * 1000.0).to_u64()
+    let day_as_seconds = day_as_seconds_u64
+    if milli >= 1000 {
+        day_as_seconds += 1
+        milli = 0
+    }
+    if day_as_seconds >= DAY_SECONDS_U64 {
+        let next_day = if raw_days < max_days { raw_days + 1 } else { max_days }
+        return serial_to_datetime(next_day.to_f64(), is_1904)
+    }
+
+    // Shift epoch back to 1600-01-01 to compute 400/100/4/1 year blocks without branching bugs.
+    let days: u64 = if is_1904 {
+        raw_days + 111_033
+    } else if raw_days > YEAR_DAYS {
+        raw_days + 109_571
+    } else {
+        raw_days + 109_572
+    }
+
+    let year_days_400 = days / YEAR_DAYS_400
+    days = days % YEAR_DAYS_400
+
+    let year_days_100: u64 = 0
+    if days < YEAR_DAYS_100 {
+        year_days_100 = days / YEAR_DAYS_100
+        days = days % YEAR_DAYS_100
+    } else {
+        year_days_100 = 1 + (days - YEAR_DAYS_100) / (YEAR_DAYS_100 - 1)
+        days = (days - YEAR_DAYS_100) % (YEAR_DAYS_100 - 1)
+    }
+
+    let year_days_4: u64 = 0
+    let non_leap_year_block = false
+    if year_days_100 == 0 {
+        year_days_4 = days / YEAR_DAYS_4
+        days = days % YEAR_DAYS_4
+    } else if days < YEAR_DAYS_4 {
+        year_days_4 = days / (YEAR_DAYS_4 - 1)
+        days = days % (YEAR_DAYS_4 - 1)
+        non_leap_year_block = true
+    } else {
+        year_days_4 = 1 + (days - (YEAR_DAYS_4 - 1)) / YEAR_DAYS_4
+        days = (days - (YEAR_DAYS_4 - 1)) % YEAR_DAYS_4
+    }
+
+    let year_days_1: u64 = 0
+    if non_leap_year_block {
+        year_days_1 = days / YEAR_DAYS
+        days = days % YEAR_DAYS
+    } else if days < YEAR_DAYS + 1 {
+        year_days_1 = days / (YEAR_DAYS + 1)
+        days = days % (YEAR_DAYS + 1)
+    } else {
+        year_days_1 = 1 + (days - (YEAR_DAYS + 1)) / YEAR_DAYS
+        days = (days - (YEAR_DAYS + 1)) % YEAR_DAYS
+    }
+
+    let year = 1600 + year_days_400 * 400 + year_days_100 * 100 + year_days_4 * 4 + year_days_1
+    days += 1
+
+    if is_leap_year_u64(year) {
+        months[1] = 29
+    }
+    if !is_1904 && year == 1900 {
+        months[1] = 29
+        if raw_days == 366 {
+            days += 1
+        }
+    }
+
+    let month: u64 = 1
+    for m_idx in 0u64..12u64 {
+        let mdays = months[m_idx]
+        if days > mdays {
+            days -= mdays
+            month += 1
+        } else {
+            break
+        }
+    }
+
+    let hour = day_as_seconds / HOUR_SECONDS_U64
+    let rem_sec = day_as_seconds - hour * HOUR_SECONDS_U64
+    let minute = rem_sec / MINUTE_SECONDS_U64
+    let second = rem_sec % MINUTE_SECONDS_U64
+
+    DateTimeParts {
+        year: year.to_u16(),
+        month: month.to_u8(),
+        day: days.to_u8(),
+        hour: hour.to_u8(),
+        minute: minute.to_u8(),
+        second: second.to_u8(),
+        millisecond: milli.to_u16(),
+    }
+}
+
+/// Convert calendar components into an Excel serial date/time for either the 1900 or 1904 epoch.
+pub fn datetime_to_serial(parts: DateTimeParts, is_1904: bool) -> f64 fails { Error } {
+    if parts.hour > 23 {
+        fail Error.InvalidDateTime { reason: "hour must be in 0..=23" }
+    }
+    if parts.minute > 59 {
+        fail Error.InvalidDateTime { reason: "minute must be in 0..=59" }
+    }
+    if parts.second > 59 {
+        fail Error.InvalidDateTime { reason: "second must be in 0..=59" }
+    }
+    if parts.millisecond > 999 {
+        fail Error.InvalidDateTime { reason: "millisecond must be in 0..=999" }
+    }
+
+    let sec_total: f64 = parts.hour.to_f64() * 3600.0
+        + parts.minute.to_f64() * 60.0
+        + parts.second.to_f64()
+        + parts.millisecond.to_f64() / 1000.0
+    let frac: f64 = sec_total / DAY_SECONDS_F64
+
+    let year = parts.year
+    let month = parts.month
+    let day = parts.day
+
+    // Validate date bounds.
+    if year > 9999 {
+        fail Error.InvalidDateTime { reason: "year exceeds 9999" }
+    }
+    if is_1904 {
+        if year < 1904 {
+            fail Error.InvalidDateTime { reason: "year before 1904 in 1904 date system" }
+        }
+    } else {
+        if year < 1900 && !(year == 1899 && month == 12 && day == 31) {
+            fail Error.InvalidDateTime { reason: "year before 1900 in 1900 date system" }
+        }
+    }
+    if month < 1 || month > 12 {
+        fail Error.InvalidDateTime { reason: "month must be in 1..=12" }
+    }
+
+    let months: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let max_feb: u32 = if is_leap_year(year) || (!is_1904 && year == 1900) { 29 } else { 28 }
+    let max_day: u32 = if month == 2 { max_feb } else { months[(month - 1).to_u64()] }
+    if day < 1 || day.to_u32() > max_day {
+        fail Error.InvalidDateTime { reason: "day out of range for month/year" }
+    }
+
+    if !is_1904 {
+        if year == 1899 && month == 12 && day == 31 {
+            return frac
+        }
+        if year == 1900 && month == 2 && day == 29 {
+            return 60.0 + frac
+        }
+    }
+
+    let epoch: u32 = if is_1904 { 1904 } else { 1900 }
+    let epoch_offset: u32 = if is_1904 { 4 } else { 0 }
+    let range: u32 = year.to_u32() - epoch
+
+    let leap_day: u32 = 0
+    if is_leap_year(year) {
+        months[1] = 29
+        leap_day = 1
+    }
+
+    let days: u32 = 0
+    let m: u8 = 1
+    while m < month {
+        days += months[(m - 1).to_u64()]
+        m += 1
+    }
+    days += day.to_u32()
+    days += range * 365
+    days += range / 4
+    days -= (range + epoch_offset) / 100
+    days += (range + epoch_offset + 300) / 400
+    days -= leap_day
+
+    if !is_1904 && days > 59 {
+        // Account for Excel's non-existent 1900-02-29.
+        days += 1
+    }
+
+    days.to_f64() + frac
+}
+
+/// Convenience helper converting `(year, month, day)` to an Excel serial date.
+pub fn date_to_serial(year: u16, month: u8, day: u8, is_1904: bool) -> f64 fails { Error } {
+    datetime_to_serial(DateTimeParts.ymd(year, month, day), is_1904)?
+}
+
+/// Convert wall-clock time to an Excel fractional day (`0.0 <= serial < 1.0`).
+pub fn time_to_serial(hour: u8, minute: u8, second: u8, millisecond: u16) -> f64 fails { Error } {
+    if hour > 23 || minute > 59 || second > 59 || millisecond > 999 {
+        fail Error.InvalidDateTime { reason: "invalid time component" }
+    }
+    let total = hour.to_f64() * 3600.0
+        + minute.to_f64() * 60.0
+        + second.to_f64()
+        + millisecond.to_f64() / 1000.0
+    total / DAY_SECONDS_F64
+}
+
+priv fn parse_ascii_digits(bs: [u8], from: u64, len: u64) -> Option<u64> {
+    if from + len > bs.len() { return .None }
+    let v: u64 = 0
+    for i in from..from + len {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// Parse an ISO-8601 date/datetime string (as stored in Strict OOXML `t="d"` cells) into an Excel serial date.
+pub fn parse_iso_datetime(s: str, is_1904: bool) -> Option<f64> {
+    let trimmed = s.trim()
+    let bs: [u8] = trimmed
+    let n = bs.len()
+    if n < 10 { return .None }
+    if bs[4] != '-' || bs[7] != '-' { return .None }
+    let .Some(year) = parse_ascii_digits(bs, 0, 4) else { return .None }
+    let .Some(month) = parse_ascii_digits(bs, 5, 2) else { return .None }
+    let .Some(day) = parse_ascii_digits(bs, 8, 2) else { return .None }
+    let hour: u64 = 0
+    let minute: u64 = 0
+    let second: u64 = 0
+    let milli: u64 = 0
+    if n >= 16 && (bs[10] == 'T' || bs[10] == 't' || bs[10] == ' ') && bs[13] == ':' {
+        let .Some(h) = parse_ascii_digits(bs, 11, 2) else { return .None }
+        let .Some(m) = parse_ascii_digits(bs, 14, 2) else { return .None }
+        hour = h
+        minute = m
+        if n >= 19 && bs[16] == ':' {
+            let .Some(sec) = parse_ascii_digits(bs, 17, 2) else { return .None }
+            second = sec
+            if n > 20 && bs[19] == '.' {
+                let p: u64 = 20
+                let scale: u64 = 100
+                while p < n && bs[p] >= '0' && bs[p] <= '9' {
+                    if scale > 0 {
+                        milli += (bs[p] - '0').to_u64() * scale
+                        scale = scale / 10
+                    }
+                    p += 1
+                }
+            }
+        }
+    }
+    let parts = DateTimeParts {
+        year: year.to_u16(),
+        month: month.to_u8(),
+        day: day.to_u8(),
+        hour: hour.to_u8(),
+        minute: minute.to_u8(),
+        second: second.to_u8(),
+        millisecond: milli.to_u16(),
+    }
+    let res: Option<f64> = try datetime_to_serial(parts, is_1904)
+    res
+}

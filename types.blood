@@ -1,0 +1,855 @@
+/// Core data types for OOXML spreadsheets: cell values, cell errors, styles, metadata,
+/// dense `Range`, row iteration, and CSV/JSON serialization.
+namespace xlsx
+
+/// Standard Excel formula/cell error values (ECMA-376 §18.17.2.5 + modern dynamic-array errors).
+@derive(Eq, Show)
+pub enum CellError {
+    Div0
+    Na
+    Name
+    Null
+    Num
+    Ref
+    Value
+    GettingData
+    Spill
+    Calc
+    Blocked
+    Unknown
+    Field
+    Connect
+    Busy
+    Python
+    Other { code: str }
+}
+
+/// Parse an Excel error literal (`"#DIV/0!"`, `"#N/A"`, `"#NAME?"`, etc.).
+pub fn CellError.parse(s: str) -> CellError {
+    match s {
+        "#DIV/0!" => .Div0,
+        "#N/A" => .Na,
+        "#NAME?" => .Name,
+        "#NULL!" => .Null,
+        "#NUM!" => .Num,
+        "#REF!" => .Ref,
+        "#VALUE!" => .Value,
+        "#GETTING_DATA" => .GettingData,
+        "#DATA!" => .GettingData,
+        "#SPILL!" => .Spill,
+        "#CALC!" => .Calc,
+        "#BLOCKED!" => .Blocked,
+        "#UNKNOWN!" => .Unknown,
+        "#FIELD!" => .Field,
+        "#CONNECT!" => .Connect,
+        "#BUSY!" => .Busy,
+        "#PYTHON!" => .Python,
+        _ => .Other { code: s.clone() },
+    }
+}
+
+/// Format a `CellError` back to its canonical Excel string (`"#DIV/0!"`, `"#N/A"`, ...).
+pub fn CellError.to_str(e: CellError) -> str {
+    match e {
+        .Div0 => "#DIV/0!",
+        .Na => "#N/A",
+        .Name => "#NAME?",
+        .Null => "#NULL!",
+        .Num => "#NUM!",
+        .Ref => "#REF!",
+        .Value => "#VALUE!",
+        .GettingData => "#GETTING_DATA",
+        .Spill => "#SPILL!",
+        .Calc => "#CALC!",
+        .Blocked => "#BLOCKED!",
+        .Unknown => "#UNKNOWN!",
+        .Field => "#FIELD!",
+        .Connect => "#CONNECT!",
+        .Busy => "#BUSY!",
+        .Python => "#PYTHON!",
+        .Other { code } => code.clone(),
+    }
+}
+
+/// Typed value stored in a worksheet cell.
+@derive(Eq, Show)
+pub enum CellValue {
+    Empty
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Bool(bool)
+    DateTime(f64)
+    Error(CellError)
+}
+
+/// Whether `v` is `CellValue.Empty`.
+pub fn CellValue.is_empty(v: CellValue) -> bool {
+    v is .Empty
+}
+
+/// Extract an `i64` if `v` is `CellValue.Int`.
+pub fn CellValue.as_int(v: CellValue) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Extract an `f64` if `v` is `CellValue.Float`, `CellValue.Int`, or `CellValue.DateTime`.
+pub fn CellValue.as_float(v: CellValue) -> Option<f64> {
+    match v {
+        .Float(x) => .Some(x),
+        .Int(n) => .Some(n.to_f64()),
+        .DateTime(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+/// Borrow the string payload if `v` is `CellValue.Str`.
+pub fn CellValue.as_str(v: CellValue) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Extract a `bool` if `v` is `CellValue.Bool`.
+pub fn CellValue.as_bool(v: CellValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Extract the raw Excel serial number if `v` is `CellValue.DateTime`.
+pub fn CellValue.as_datetime_serial(v: CellValue) -> Option<f64> {
+    match v {
+        .DateTime(serial) => .Some(serial),
+        _ => .None,
+    }
+}
+
+/// Decode `CellValue.DateTime(serial)` into calendar components using the workbook's date system.
+pub fn CellValue.to_datetime_parts(v: CellValue, is_1904: bool) -> Option<DateTimeParts> {
+    match v {
+        .DateTime(serial) => .Some(serial_to_datetime(serial, is_1904)),
+        _ => .None,
+    }
+}
+
+/// Extract the `CellError` if `v` is `CellValue.Error`.
+pub fn CellValue.as_error(v: CellValue) -> Option<CellError> {
+    match v {
+        .Error(e) => .Some(e.clone()),
+        _ => .None,
+    }
+}
+
+/// Render `v` into a human-readable string (empty for `Empty`, ISO-8601 for `DateTime`).
+pub fn CellValue.to_display_string(v: CellValue, is_1904: bool) -> str {
+    match v {
+        .Empty => "",
+        .Int(n) => {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            s
+        },
+        .Float(x) => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, x)
+            s
+        },
+        .Str(s) => s.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        .DateTime(serial) => serial_to_datetime(serial, is_1904).to_iso_string(),
+        .Error(e) => e.to_str(),
+    }
+}
+
+/// Kind of sheet declared in `xl/_rels/workbook.xml.rels`.
+@derive(Copy, Eq, Show)
+pub enum SheetKind {
+    Worksheet
+    Chartsheet
+    Dialogsheet
+    Macrosheet
+}
+
+/// Visibility state of a sheet (`<sheet state="..."/>`).
+@derive(Copy, Eq, Show)
+pub enum SheetVisibility {
+    Visible
+    Hidden
+    VeryHidden
+}
+
+/// Metadata for one sheet in a workbook, in tab order.
+@derive(Eq, Show)
+pub struct SheetMeta {
+    pub name: str
+    pub sheet_id: u32
+    pub rel_id: str
+    pub path: str
+    pub kind: SheetKind
+    pub visibility: SheetVisibility
+}
+
+/// Workbook- or sheet-scoped defined name (`<definedName>`).
+@derive(Eq, Show)
+pub struct DefinedName {
+    pub name: str
+    pub formula: str
+    pub local_sheet_id: Option<u32> = .None
+}
+
+/// Document properties parsed from `docProps/core.xml` and `docProps/app.xml`.
+@derive(Eq, Show)
+pub struct DocumentProperties {
+    pub title: Option<str> = .None
+    pub creator: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub last_modified_by: Option<str> = .None
+    pub application: Option<str> = .None
+}
+
+/// Border line style (ECMA-376 ST_BorderStyle).
+@derive(Copy, Eq, Show)
+pub enum BorderStyle {
+    None
+    Thin
+    Medium
+    Thick
+    Dashed
+    Dotted
+    Double
+    Hair
+    MediumDashed
+    DashDot
+    MediumDashDot
+    DashDotDot
+    MediumDashDotDot
+    SlantDashDot
+}
+
+/// Convert `BorderStyle` to its OOXML attribute string (empty for `.None`).
+pub fn BorderStyle.to_xml_str(b: BorderStyle) -> str {
+    match b {
+        .None => "",
+        .Thin => "thin",
+        .Medium => "medium",
+        .Thick => "thick",
+        .Dashed => "dashed",
+        .Dotted => "dotted",
+        .Double => "double",
+        .Hair => "hair",
+        .MediumDashed => "mediumDashed",
+        .DashDot => "dashDot",
+        .MediumDashDot => "mediumDashDot",
+        .DashDotDot => "dashDotDot",
+        .MediumDashDotDot => "mediumDashDotDot",
+        .SlantDashDot => "slantDashDot",
+    }
+}
+
+/// Parse an OOXML `style="..."` border attribute into `BorderStyle`.
+pub fn BorderStyle.parse(s: str) -> BorderStyle {
+    match s {
+        "thin" => .Thin,
+        "medium" => .Medium,
+        "thick" => .Thick,
+        "dashed" => .Dashed,
+        "dotted" => .Dotted,
+        "double" => .Double,
+        "hair" => .Hair,
+        "mediumDashed" => .MediumDashed,
+        "dashDot" => .DashDot,
+        "mediumDashDot" => .MediumDashDot,
+        "dashDotDot" => .DashDotDot,
+        "mediumDashDotDot" => .MediumDashDotDot,
+        "slantDashDot" => .SlantDashDot,
+        _ => .None,
+    }
+}
+
+/// One side of a cell border.
+@derive(Eq, Show)
+pub struct BorderSide {
+    pub style: BorderStyle = .None
+    pub color: Option<str> = .None
+}
+
+/// Four-sided cell border configuration.
+@derive(Eq, Show)
+pub struct Borders {
+    pub left: BorderSide = BorderSide {}
+    pub right: BorderSide = BorderSide {}
+    pub top: BorderSide = BorderSide {}
+    pub bottom: BorderSide = BorderSide {}
+}
+
+/// Create uniform borders on all four sides with optional RGB hex color (`"RRGGBB"` or `"AARRGGBB"`).
+pub fn Borders.all(style: BorderStyle, color: Option<str>) -> Borders {
+    let side = BorderSide { style, color: color.clone() }
+    Borders {
+        left: side.clone(),
+        right: side.clone(),
+        top: side.clone(),
+        bottom: side,
+    }
+}
+
+/// Horizontal cell alignment (ECMA-376 ST_HorizontalAlignment).
+@derive(Copy, Eq, Show)
+pub enum HAlign {
+    General
+    Left
+    Center
+    Right
+    Fill
+    Justify
+    CenterContinuous
+    Distributed
+}
+
+pub fn HAlign.to_xml_str(a: HAlign) -> str {
+    match a {
+        .General => "",
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+        .Fill => "fill",
+        .Justify => "justify",
+        .CenterContinuous => "centerContinuous",
+        .Distributed => "distributed",
+    }
+}
+
+pub fn HAlign.parse(s: str) -> HAlign {
+    match s {
+        "left" => .Left,
+        "center" => .Center,
+        "right" => .Right,
+        "fill" => .Fill,
+        "justify" => .Justify,
+        "centerContinuous" => .CenterContinuous,
+        "distributed" => .Distributed,
+        _ => .General,
+    }
+}
+
+/// Vertical cell alignment (ECMA-376 ST_VerticalAlignment).
+@derive(Copy, Eq, Show)
+pub enum VAlign {
+    Bottom
+    Top
+    Center
+    Justify
+    Distributed
+}
+
+pub fn VAlign.to_xml_str(a: VAlign) -> str {
+    match a {
+        .Bottom => "",
+        .Top => "top",
+        .Center => "center",
+        .Justify => "justify",
+        .Distributed => "distributed",
+    }
+}
+
+pub fn VAlign.parse(s: str) -> VAlign {
+    match s {
+        "top" => .Top,
+        "center" => .Center,
+        "justify" => .Justify,
+        "distributed" => .Distributed,
+        _ => .Bottom,
+    }
+}
+
+/// Cell text alignment options.
+@derive(Copy, Eq, Show)
+pub struct Alignment {
+    pub horizontal: HAlign = .General
+    pub vertical: VAlign = .Bottom
+    pub wrap_text: bool = false
+    pub text_rotation: u16 = 0
+    pub indent: u8 = 0
+}
+
+pub fn Alignment.is_default(a: Alignment) -> bool {
+    a.horizontal is .General && a.vertical is .Bottom && !a.wrap_text && a.text_rotation == 0 && a.indent == 0
+}
+
+/// Complete cell formatting description shared between writer and reader.
+/// Colors accept 6-digit RGB (`"1F4E78"`, `"#1F4E78"`) or 8-digit ARGB (`"FF1F4E78"`).
+@derive(Eq, Show)
+pub struct Style {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strikethrough: bool = false
+    pub font_name: str = "Calibri"
+    pub font_size: f64 = 11.0
+    pub font_color: Option<str> = .None
+    pub fill_color: Option<str> = .None
+    pub borders: Borders = Borders {}
+    pub alignment: Alignment = Alignment {}
+    pub num_format: Option<str> = .None
+    pub num_format_id: Option<u16> = .None
+}
+
+/// Construct a default unformatted cell `Style` (Calibri 11pt, General number format).
+pub fn Style.new() -> Style {
+    Style {}
+}
+
+pub fn Style.with_bold(move s: Style, bold: bool) -> Style {
+    Style { bold, ..move s }
+}
+
+pub fn Style.with_italic(move s: Style, italic: bool) -> Style {
+    Style { italic, ..move s }
+}
+
+pub fn Style.with_underline(move s: Style, underline: bool) -> Style {
+    Style { underline, ..move s }
+}
+
+pub fn Style.with_strikethrough(move s: Style, strikethrough: bool) -> Style {
+    Style { strikethrough, ..move s }
+}
+
+pub fn Style.with_font_name(move s: Style, font_name: str) -> Style {
+    Style { font_name: font_name.clone(), ..move s }
+}
+
+pub fn Style.with_font_size(move s: Style, font_size: f64) -> Style {
+    Style { font_size, ..move s }
+}
+
+pub fn Style.with_font_color(move s: Style, color: str) -> Style {
+    Style { font_color: .Some(color.clone()), ..move s }
+}
+
+pub fn Style.with_fill_color(move s: Style, color: str) -> Style {
+    Style { fill_color: .Some(color.clone()), ..move s }
+}
+
+pub fn Style.with_borders(move s: Style, move borders: Borders) -> Style {
+    Style { borders, ..move s }
+}
+
+pub fn Style.with_border_all(move s: Style, style: BorderStyle, color: Option<str>) -> Style {
+    Style { borders: Borders.all(style, color), ..move s }
+}
+
+pub fn Style.with_alignment(move s: Style, alignment: Alignment) -> Style {
+    Style { alignment, ..move s }
+}
+
+pub fn Style.with_halign(move s: Style, horizontal: HAlign) -> Style {
+    let al = Alignment { horizontal, ..s.alignment }
+    Style { alignment: al, ..move s }
+}
+
+pub fn Style.with_valign(move s: Style, vertical: VAlign) -> Style {
+    let al = Alignment { vertical, ..s.alignment }
+    Style { alignment: al, ..move s }
+}
+
+pub fn Style.with_wrap_text(move s: Style, wrap_text: bool) -> Style {
+    let al = Alignment { wrap_text, ..s.alignment }
+    Style { alignment: al, ..move s }
+}
+
+pub fn Style.with_num_format(move s: Style, fmt: str) -> Style {
+    Style { num_format: .Some(fmt.clone()), num_format_id: .None, ..move s }
+}
+
+pub fn Style.with_num_format_id(move s: Style, id: u16) -> Style {
+    Style { num_format_id: .Some(id), num_format: .None, ..move s }
+}
+
+/// Normalize `"#RRGGBB"`, `"RRGGBB"`, or `"AARRGGBB"` into uppercase 8-char ARGB (`"FFRRGGBB"`).
+priv fn normalize_argb(raw: str) -> str fails { Error } {
+    let s: view str = if raw.starts_with("#") { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    let bs: [u8] = s
+    let n = bs.len()
+    if n != 6 && n != 8 {
+        fail Error.InvalidColor { value: raw.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(8)
+    if n == 6 {
+        out.push_str("FF")
+    }
+    for i in 0..n {
+        let b = bs[i]
+        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') {
+            out.push_byte(b)
+        } else if b >= 'a' && b <= 'f' {
+            out.push_byte(b - 32u8)
+        } else {
+            fail Error.InvalidColor { value: raw.clone() }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Cell hyperlink metadata (external URL or internal worksheet location).
+@derive(Eq, Show)
+pub struct Hyperlink {
+    pub cell: CellCoord
+    pub target: str
+    pub display: Option<str> = .None
+    pub tooltip: Option<str> = .None
+    pub is_internal: bool = false
+}
+
+/// Worksheet freeze-pane split coordinate (0-based top-left unfrozen cell: `(1, 0)` freezes row 1).
+@derive(Copy, Eq, Show)
+pub struct FreezePane {
+    pub row: u32
+    pub col: u32
+}
+
+/// Column width specification covering `first_col..=last_col` (0-based inclusive).
+@derive(Copy, Eq, Show)
+pub struct ColWidth {
+    pub first_col: u32
+    pub last_col: u32
+    pub width: f64
+}
+
+/// Dense rectangular grid of `CellValue`s spanning `start..=end` (0-based inclusive).
+pub struct Range {
+    priv start_row: u32
+    priv start_col: u32
+    priv end_row: u32
+    priv end_col: u32
+    priv is_empty_range: bool
+    priv is_1904: bool
+    priv cells: Vec<CellValue>
+}
+
+/// Create an empty `Range`.
+pub fn Range.empty(is_1904: bool) -> Range {
+    Range {
+        start_row: 0,
+        start_col: 0,
+        end_row: 0,
+        end_col: 0,
+        is_empty_range: true,
+        is_1904,
+        cells: Vec.new<CellValue>(),
+    }
+}
+
+/// Construct a dense `Range` from row-major cells (package-private helper).
+priv fn range_from_dense(
+    start_row: u32,
+    start_col: u32,
+    end_row: u32,
+    end_col: u32,
+    is_1904: bool,
+    move cells: Vec<CellValue>,
+) -> Range {
+    Range {
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+        is_empty_range: false,
+        is_1904,
+        cells,
+    }
+}
+
+/// Whether this range has no cells.
+pub fn Range.is_empty(r: Range) -> bool {
+    r.is_empty_range
+}
+
+/// Top-left `(row, col)` coordinate (0-based), or `.None` if empty.
+pub fn Range.start(r: Range) -> Option<CellCoord> {
+    if r.is_empty_range { .None } else { .Some(CellCoord { row: r.start_row, col: r.start_col }) }
+}
+
+/// Bottom-right `(row, col)` coordinate (0-based, inclusive), or `.None` if empty.
+pub fn Range.end(r: Range) -> Option<CellCoord> {
+    if r.is_empty_range { .None } else { .Some(CellCoord { row: r.end_row, col: r.end_col }) }
+}
+
+/// Bounding `CellRange`, or `.None` if empty.
+pub fn Range.bounds(r: Range) -> Option<CellRange> {
+    if r.is_empty_range {
+        .None
+    } else {
+        .Some(CellRange {
+            start_row: r.start_row,
+            start_col: r.start_col,
+            end_row: r.end_row,
+            end_col: r.end_col,
+        })
+    }
+}
+
+/// Number of rows in `r`.
+pub fn Range.height(r: Range) -> u32 {
+    if r.is_empty_range { 0 } else { r.end_row - r.start_row + 1 }
+}
+
+/// Number of columns in `r`.
+pub fn Range.width(r: Range) -> u32 {
+    if r.is_empty_range { 0 } else { r.end_col - r.start_col + 1 }
+}
+
+/// Total number of cells (`height * width`) in `r`.
+pub fn Range.len(r: Range) -> u64 {
+    r.cells.len()
+}
+
+/// Whether this range uses the 1904 date epoch.
+pub fn Range.is_1904_dates(r: Range) -> bool {
+    r.is_1904
+}
+
+/// Borrow the cell at absolute worksheet coordinate `(row, col)` (0-based), or `.None` if outside the range.
+pub fn Range.get(r: Range, row: u32, col: u32) -> Option<view CellValue> {
+    if r.is_empty_range { return .None }
+    if row < r.start_row || row > r.end_row || col < r.start_col || col > r.end_col {
+        return .None
+    }
+    let w: u64 = (r.end_col - r.start_col + 1).to_u64()
+    let idx: u64 = (row - r.start_row).to_u64() * w + (col - r.start_col).to_u64()
+    r.cells.get_view(idx)
+}
+
+/// Borrow the cell at range-relative offset `(rel_row, rel_col)` (0-based), or `.None` if out of bounds.
+pub fn Range.get_relative(r: Range, rel_row: u32, rel_col: u32) -> Option<view CellValue> {
+    if r.is_empty_range { return .None }
+    let h = r.height()
+    let w = r.width()
+    if rel_row >= h || rel_col >= w { return .None }
+    let idx: u64 = rel_row.to_u64() * w.to_u64() + rel_col.to_u64()
+    r.cells.get_view(idx)
+}
+
+/// Borrow the cell at A1 reference (e.g. `"B3"`), or `.None` if outside the range.
+pub fn Range.get_ref(r: Range, a1: str) -> Option<view CellValue> fails { Error } {
+    let coord = parse_cell_ref(a1)?
+    r.get(coord.row, coord.col)
+}
+
+/// Zero-copy borrowed slice of all cells in range-relative row `rel_row`.
+pub fn Range.row(r: Range, rel_row: u32) -> [CellValue] {
+    if r.is_empty_range || rel_row >= r.height() {
+        let empty: [CellValue] = r.cells.view_of()[0..0]
+        return empty
+    }
+    let w: u64 = r.width().to_u64()
+    let lo: u64 = rel_row.to_u64() * w
+    r.cells.view_of()[lo..lo + w]
+}
+
+/// Iterate over each row in `r` without copying cell values.
+pub fn Range.for_each_row(r: Range, f: (u32, [CellValue]) -> () fails E) fails E {
+    let h = r.height()
+    let w: u64 = r.width().to_u64()
+    let all = r.cells.view_of()
+    for row_i in 0u32..h {
+        let lo: u64 = row_i.to_u64() * w
+        f(r.start_row + row_i, all[lo..lo + w])?
+    }
+}
+
+/// Owned row iterator implementing `std.Iter<Vec<CellValue>>` for `for row in range.rows()`.
+pub struct RowIter {
+    priv cells: Vec<CellValue>
+    priv width: u64
+    priv height: u64
+    priv cursor: u64
+}
+
+impl std.Iter<Vec<CellValue>> for RowIter {
+    fn next(mut s: RowIter) -> Option<Vec<CellValue>> {
+        if s.cursor >= s.height {
+            return .None
+        }
+        let lo = s.cursor * s.width
+        let hi = lo + s.width
+        s.cursor += 1
+        .Some(s.cells.slice(lo, hi))
+    }
+}
+
+/// Return a `std.Iter` over rows of `r` (usable directly in `for row in range.rows()`).
+pub fn Range.rows(r: Range) -> RowIter {
+    RowIter {
+        cells: r.cells.clone(),
+        width: r.width().to_u64(),
+        height: r.height().to_u64(),
+        cursor: 0,
+    }
+}
+
+priv fn push_csv_field(mut out: std.bytes.Bytes, text: str, delim: u8) {
+    let bs: [u8] = text
+    let n = bs.len()
+    let needs_quote = for i in 0..n {
+        let b = bs[i]
+        if b == delim || b == '"' || b == '\n' || b == '\r' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_quote {
+        out.push_bytes(bs)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..n {
+        let b = bs[i]
+        if b == '"' {
+            out.push_byte('"')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+/// Convert `r` to RFC 4180 CSV (comma-delimited, `\n` line endings).
+pub fn Range.to_csv(r: Range) -> str {
+    r.to_csv_with_delimiter(',')
+}
+
+/// Convert `r` to delimited text (e.g. `,` for CSV, `;` for PT-BR CSV, `\t` for TSV).
+pub fn Range.to_csv_with_delimiter(r: Range, delim: u8) -> str {
+    if r.is_empty_range { return "" }
+    let h = r.height()
+    let w = r.width()
+    let out = std.bytes.Bytes.with_capacity(r.cells.len() * 8)
+    for row_i in 0u32..h {
+        let row_slice = r.row(row_i)
+        for col_i in 0u32..w {
+            if col_i > 0 { out.push_byte(delim) }
+            let text = row_slice[col_i.to_u64()].to_display_string(r.is_1904)
+            push_csv_field(mut out, text, delim)
+        }
+        if row_i + 1 < h {
+            out.push_byte('\n')
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    let n = bs.len()
+    for i in 0..n {
+        let b = bs[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0Cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0Au8 {
+            out.push_str("\\n")
+        } else if b == 0x0Du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_cell(mut out: std.bytes.Bytes, cell: CellValue, is_1904: bool) {
+    match cell {
+        .Empty => out.push_str("null"),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            if std.f64.is_finite(x) {
+                write_f64_str(mut out, x)
+            } else {
+                out.push_str("null")
+            }
+        },
+        .Str(s) => push_json_str(mut out, s),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .DateTime(serial) => {
+            let iso = serial_to_datetime(serial, is_1904).to_iso_string()
+            push_json_str(mut out, iso)
+        },
+        .Error(e) => push_json_str(mut out, e.to_str()),
+    }
+}
+
+/// Convert `r` to a JSON array of row arrays (`[[...], [...]]`).
+pub fn Range.to_json(r: Range) -> str {
+    if r.is_empty_range { return "[]" }
+    let h = r.height()
+    let w = r.width()
+    let out = std.bytes.Bytes.with_capacity(r.cells.len() * 12 + 16)
+    out.push_byte('[')
+    for row_i in 0u32..h {
+        if row_i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        let row_slice = r.row(row_i)
+        for col_i in 0u32..w {
+            if col_i > 0 { out.push_byte(',') }
+            push_json_cell(mut out, row_slice[col_i.to_u64()], r.is_1904)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Convert `r` to a JSON array of objects using row 0 as header keys (`[{"col": val}, ...]`).
+/// Empty header cells fall back to `"col_N"` (1-based column offset).
+pub fn Range.to_json_records(r: Range) -> str {
+    if r.is_empty_range || r.height() <= 1 { return "[]" }
+    let h = r.height()
+    let w = r.width()
+    let headers: Vec<str> = Vec.with_capacity<str>(w.to_u64())
+    let header_row = r.row(0)
+    for col_i in 0u32..w {
+        let name = header_row[col_i.to_u64()].to_display_string(r.is_1904)
+        if name.is_empty() {
+            let fallback: str = "col_"
+            std.text.push_u64(mut fallback, (col_i + 1).to_u64())
+            headers.push(move fallback)
+        } else {
+            headers.push(move name)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(r.cells.len() * 16 + 16)
+    out.push_byte('[')
+    for row_i in 1u32..h {
+        if row_i > 1 { out.push_byte(',') }
+        out.push_byte('{')
+        let row_slice = r.row(row_i)
+        for col_i in 0u32..w {
+            if col_i > 0 { out.push_byte(',') }
+            push_json_str(mut out, headers[col_i.to_u64()])
+            out.push_byte(':')
+            push_json_cell(mut out, row_slice[col_i.to_u64()], r.is_1904)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
