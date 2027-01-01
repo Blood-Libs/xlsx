@@ -1,0 +1,29 @@
+# xlsx (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) OOXML (.xlsx) spreadsheet reader and writer
+
+- Version: v0.2.0
+- Package name: xlsx
+- Install: `blood pkg add github:Blood-Libs/xlsx@v0.2.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/xlsx
+- Docs: https://blood-libs.github.io/xlsx/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.684 ms vs Rust 2.090 ms (1.24x Rust/Blood)
+- WASM32: Blood 2.380 ms (Rust N/A freestanding)
+- Native ELF: Blood 894.0 KiB vs Rust 2052.6 KiB (-56%)
+- Peak RSS: Blood 3772 KiB vs Rust 4880 KiB (-23%)
+
+## Modules (8 source files, 6362 LOC, 18 pub fn)
+- `coords.blood` (376 LOC, 7 pub fn, 4 pub types)
+- `datetime.blood` (374 LOC, 6 pub fn, 1 pub types)
+- `error.blood` (104 LOC, 0 pub fn, 8 pub types)
+- `formats.blood` (152 LOC, 3 pub fn, 1 pub types)
+- `reader.blood` (1625 LOC, 0 pub fn, 2 pub types)
+- `types.blood` (855 LOC, 0 pub fn, 19 pub types)
+- `writer.blood` (1523 LOC, 1 pub fn, 2 pub types)
+- `xml_escape.blood` (379 LOC, 1 pub fn, 0 pub types)
