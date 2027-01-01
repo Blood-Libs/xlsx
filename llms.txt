@@ -27,3 +27,6 @@
 - `types.blood` (855 LOC, 0 pub fn, 19 pub types)
 - `writer.blood` (1523 LOC, 1 pub fn, 2 pub types)
 - `xml_escape.blood` (379 LOC, 1 pub fn, 0 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
